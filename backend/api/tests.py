@@ -1430,4 +1430,22 @@ class FullCentralWorkerAndPPEMonitoringPipelineTestCase(TestCase):
         self.assertEqual(r_worker['ppe']['helmet'], 'MISSING')
         self.assertEqual(r_worker['ppe']['vest'], 'MISSING')
         self.assertTrue(Violation.objects.filter(worker=w, violation_type='Helmet Missing').exists())
-        self.assertTrue(Violation.objects.filter(worker=w, violation_type='Vest Missing').exists())
+        self.assertTrue(Violation.objects.filter(worker=w, violation_type='Safety Vest Missing').exists())
+
+        # 3) Face recognition failure isolation: even if face_recognizer raises, PPE evaluation & tracking must succeed
+        from api.views import processor
+        with patch.object(processor.face_recognizer, 'extract_embedding_with_details', side_effect=RuntimeError('Simulated ArcFace error')):
+            vf_resilient = self.client.post(
+                '/api/analysis/video-frame/',
+                json.dumps({'photo_base64': self._to_b64(reg_img), 'camera_id': 'CAM-E2E-PPE', 'frame_num': 20}),
+                content_type='application/json',
+                **self.auth,
+            )
+        self.assertEqual(vf_resilient.status_code, 200)
+        res_data = vf_resilient.json()
+        self.assertIn('frame_width', res_data)
+        self.assertIn('frame_height', res_data)
+        self.assertIn('stage_diagnostics', res_data)
+        self.assertGreaterEqual(len(res_data['tracked_workers']), 1)
+        self.assertEqual(res_data['tracked_workers'][0]['ppe']['helmet'], 'MISSING')
+        self.assertEqual(res_data['tracked_workers'][0]['ppe']['vest'], 'MISSING')

@@ -1,4 +1,5 @@
 import cv2
+import logging
 import os
 import threading
 import time
@@ -8,6 +9,8 @@ from django.conf import settings
 from .yolo_detector import SafetyYOLOv8Detector
 from .face_recognizer import ArcFaceRecognizer
 from .tracker import ByteTrackWorkerTracker
+
+logger = logging.getLogger('safevision.ai')
 
 
 class MediaProcessor:
@@ -211,15 +214,34 @@ class MediaProcessor:
         }
 
     def process_video_frame(self, frame_np, frame_num=0, confidence_thresh=0.35, session_key=None, enrolled_workers=None, face_threshold=None):
+        import time
+        t0 = time.perf_counter()
+        stage_diagnostics = {
+            'yolo': 'pending',
+            'tracking': 'pending',
+            'face_recognition': 'skipped' if not enrolled_workers else 'pending',
+            'ppe_evaluation': 'pending',
+        }
+
         annotated_frame, detections, violations, workers_analysis = self.detector.detect_image(
             frame_np, confidence_threshold=confidence_thresh
         )
+        stage_diagnostics['yolo'] = f"ok ({len(detections)} objects)"
+        stage_diagnostics['ppe_evaluation'] = f"ok ({len(workers_analysis)} workers, {len(violations)} violations)"
+        logger.info(
+            "YOLO inference & PPE evaluation completed: frame=%s objects=%s workers=%s violations=%s",
+            frame_num, len(detections), len(workers_analysis), len(violations),
+        )
 
         tracker = self._get_session_tracker(session_key)
+        face_failures = 0
+        face_matched_count = 0
         with self._tracker_lock:
             tracked_workers, active_count = tracker.update(
                 detections, frame_num, workers_analysis=workers_analysis
             )
+            stage_diagnostics['tracking'] = f"ok ({active_count} tracks)"
+            logger.info("ByteTrack tracking completed: frame=%s active_tracks=%s", frame_num, active_count)
 
             if enrolled_workers and tracked_workers:
                 h, w = frame_np.shape[:2]
@@ -229,6 +251,8 @@ class MediaProcessor:
                     id_age = abs(frame_num - tinfo.get('identity_verified_frame', -9999))
                     need_verify = (not tw.get('worker_id')) or (id_age >= 15)
                     if not need_verify:
+                        if tw.get('worker_id'):
+                            face_matched_count += 1
                         continue
 
                     wx1, wy1, wx2, wy2 = tw['box']
@@ -242,32 +266,43 @@ class MediaProcessor:
                     if head_crop.size == 0 or head_crop.shape[0] < 32 or head_crop.shape[1] < 32:
                         continue
 
-                    details = self.face_recognizer.extract_embedding_with_details(head_crop, allow_fallback=False)
-                    if not details or not details['embedding']:
-                        continue
-                    if not details['quality'].get('liveness_passed', True):
-                        continue
+                    try:
+                        details = self.face_recognizer.extract_embedding_with_details(head_crop, allow_fallback=False)
+                        if not details or not details['embedding']:
+                            continue
+                        if not details['quality'].get('liveness_passed', True):
+                            continue
 
-                    matched, score, _ = self.face_recognizer.match_worker_with_diagnostics(
-                        details['embedding'], enrolled_workers, threshold=face_threshold
-                    )
-                    if matched is not None:
-                        tracker.assign_worker_identity(
-                            num_tid,
-                            {
-                                'worker_pk': matched.id,
-                                'worker_id': matched.worker_id,
-                                'worker_name': matched.full_name,
-                                'employee_number': matched.employee_number or matched.worker_id,
-                                'confidence': score,
-                            },
-                            frame_num,
+                        matched, score, _ = self.face_recognizer.match_worker_with_diagnostics(
+                            details['embedding'], enrolled_workers, threshold=face_threshold
                         )
-                        tw['worker_pk'] = matched.id
-                        tw['worker_id'] = matched.worker_id
-                        tw['worker_name'] = matched.full_name
-                        tw['employee_number'] = matched.employee_number or matched.worker_id
-                        tw['identity_confidence'] = score
+                        if matched is not None:
+                            face_matched_count += 1
+                            tracker.assign_worker_identity(
+                                num_tid,
+                                {
+                                    'worker_pk': matched.id,
+                                    'worker_id': matched.worker_id,
+                                    'worker_name': matched.full_name,
+                                    'employee_number': matched.employee_number or matched.worker_id,
+                                    'confidence': score,
+                                },
+                                frame_num,
+                            )
+                            tw['worker_pk'] = matched.id
+                            tw['worker_id'] = matched.worker_id
+                            tw['worker_name'] = matched.full_name
+                            tw['employee_number'] = matched.employee_number or matched.worker_id
+                            tw['identity_confidence'] = score
+                    except Exception as face_exc:
+                        face_failures += 1
+                        logger.warning("Face recognition failed on track %s (PPE continues): %s", tw.get('track_id'), face_exc)
+
+                if face_failures and not face_matched_count:
+                    stage_diagnostics['face_recognition'] = f"failed ({face_failures} crop error(s); PPE active)"
+                else:
+                    stage_diagnostics['face_recognition'] = f"ok (matched={face_matched_count})"
+                logger.info("Face recognition completed: %s", stage_diagnostics['face_recognition'])
 
         box_to_track = {tuple(tw['box']): tw for tw in tracked_workers}
         idx_to_track = {}
@@ -320,9 +355,13 @@ class MediaProcessor:
         hazards = [d for d in detections if d['label'] in ('Fire', 'Smoke')]
         safety_score = self.calculate_safety_score(workers_analysis, hazards, violations)
         summary = self._build_compliance_summary(workers_analysis, violations)
+        elapsed_s = max(0.01, time.perf_counter() - t0)
+        ann_h, ann_w = annotated_frame.shape[:2]
 
         return {
             'annotated_frame': annotated_frame,
+            'frame_width': int(ann_w),
+            'frame_height': int(ann_h),
             'detections': detections,
             'violations': violations,
             'workers_analysis': workers_analysis,
@@ -331,7 +370,8 @@ class MediaProcessor:
             'active_worker_count': active_count,
             'safety_score': safety_score,
             'processing_status': 'AI Stream Active',
-            'processing_fps': 10,
+            'processing_fps': round(min(30.0, 1.0 / elapsed_s), 1),
+            'stage_diagnostics': stage_diagnostics,
             'model_capabilities': self.detector.supported_capabilities,
             'model_info': {
                 'model_name': self.detector.model_name,

@@ -1463,7 +1463,9 @@ def analyze_video_frame(request):
         source_name = camera.camera_id if camera else "Live Webcam CCTV Feed"
         try:
             frame = decode_base64_image(photo_base64)
+            logger.info("Frame decoded successfully: source=%s frame=%s shape=%s", source_name, frame_num, getattr(frame, 'shape', None))
         except ValueError as exc:
+            logger.warning("Frame decode failed: source=%s error=%s", source_name, exc)
             return Response({'error': str(exc)}, status=400)
     elif stream_url:
         source_name = f"Wireless Stream ({sanitize_text(stream_url, max_len=120)})"
@@ -1601,8 +1603,21 @@ def analyze_video_frame(request):
     if resolved_count:
         _invalidate_dashboard_cache()
 
+    stage_diag = dict(res.get('stage_diagnostics') or {})
+    stage_diag['frame_decoded'] = f"ok ({frame.shape[1]}x{frame.shape[0]})"
+    created_vios = [rv for rv in recorded_violations if rv.get('created')]
+    if created_vios:
+        logger.info("Violation event saved: count=%s ids=%s", len(created_vios), [rv['violation_id'] for rv in created_vios])
+        stage_diag['violations_saved'] = f"saved {len(created_vios)} new event(s)"
+    elif recorded_violations:
+        stage_diag['violations_saved'] = f"cooldown active ({len(recorded_violations)} matched)"
+    else:
+        stage_diag['violations_saved'] = 'none'
+
     return Response({
         'frame_b64': f"data:image/jpeg;base64,{frame_b64}",
+        'frame_width': res.get('frame_width', frame.shape[1]),
+        'frame_height': res.get('frame_height', frame.shape[0]),
         'source_name': source_name,
         'camera_location': camera.location_snapshot() if camera else None,
         'detections': res['detections'],
@@ -1617,6 +1632,7 @@ def analyze_video_frame(request):
         'safety_score': res['safety_score'],
         'processing_fps': res['processing_fps'],
         'processing_status': res['processing_status'],
+        'stage_diagnostics': stage_diag,
     })
 
 

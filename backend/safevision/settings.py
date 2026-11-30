@@ -270,7 +270,7 @@ REST_FRAMEWORK = {
         'anon': os.environ.get('THROTTLE_ANON', '60/min'),
         'user': os.environ.get('THROTTLE_USER', '300/min'),
         'login': os.environ.get('THROTTLE_LOGIN', '10/min'),
-        'ai_inference': os.environ.get('THROTTLE_AI', '60/min'),
+        'ai_inference': os.environ.get('THROTTLE_AI', '180/min'),
         'forgot_password': '5/min',
     },
     'EXCEPTION_HANDLER': 'rest_framework.views.exception_handler',

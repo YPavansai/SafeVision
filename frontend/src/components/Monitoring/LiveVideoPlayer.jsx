@@ -1,5 +1,18 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Play, Pause, Square, Volume2, VolumeX, Activity, Users, AlertTriangle, ShieldAlert, ShieldCheck } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  Play,
+  Square,
+  Volume2,
+  VolumeX,
+  Activity,
+  Users,
+  AlertTriangle,
+  ShieldAlert,
+  ShieldCheck,
+  Camera,
+  Terminal,
+  RefreshCw,
+} from 'lucide-react';
 import api from '../../services/api';
 
 const PPE_ROWS = [
@@ -19,6 +32,19 @@ function getPpeBadgeStyle(displayStatus) {
   return { background: 'rgba(245, 158, 11, 0.16)', color: 'var(--amber-primary)', border: '1px solid rgba(245, 158, 11, 0.35)' };
 }
 
+function getStatusPillStyle(tone) {
+  if (tone === 'emerald') {
+    return { background: 'rgba(16, 185, 129, 0.16)', color: 'var(--emerald-primary)', border: '1px solid rgba(16, 185, 129, 0.38)' };
+  }
+  if (tone === 'rose') {
+    return { background: 'rgba(244, 63, 94, 0.16)', color: 'var(--rose-primary)', border: '1px solid rgba(244, 63, 94, 0.38)' };
+  }
+  if (tone === 'cyan') {
+    return { background: 'rgba(6, 182, 212, 0.16)', color: 'var(--cyan-primary)', border: '1px solid rgba(6, 182, 212, 0.38)' };
+  }
+  return { background: 'rgba(148, 163, 184, 0.14)', color: 'var(--text-dark-secondary)', border: '1px solid rgba(148, 163, 184, 0.28)' };
+}
+
 export default function LiveVideoPlayer({
   activeStreamType = 'prebuilt',
   selectedVideo = 'construction_1.mp4',
@@ -26,132 +52,284 @@ export default function LiveVideoPlayer({
   selectedCameraId = '',
   cameraMetadata = null,
 }) {
-  const [isPlaying, setIsPlaying] = useState(true);
+  const [monitoringActive, setMonitoringActive] = useState(false);
+  const [cameraConnected, setCameraConnected] = useState(false);
+  const [videoPlaying, setVideoPlaying] = useState(false);
+  const [aiStatus, setAiStatus] = useState('IDLE'); // 'IDLE' | 'ACTIVE' | 'ERROR'
+  const [aiError, setAiError] = useState('');
+  const [webcamError, setWebcamError] = useState('');
   const [currentFrame, setCurrentFrame] = useState(0);
   const [frameData, setFrameData] = useState(null);
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [videoName, setVideoName] = useState(selectedVideo);
-  const [webcamError, setWebcamError] = useState('');
   const [selectedTrackKey, setSelectedTrackKey] = useState(null);
-  const intervalRef = useRef(null);
+  const [stageLogs, setStageLogs] = useState([]);
+  const [showDiagnosticsLog, setShowDiagnosticsLog] = useState(false);
+
+  const captureTimerRef = useRef(null);
+  const readyPollRef = useRef(null);
   const inFlightRef = useRef(false);
+  const abortControllerRef = useRef(null);
   const webcamFrameRef = useRef(0);
   const webcamVideoRef = useRef(null);
   const webcamCanvasRef = useRef(null);
+  const overlayCanvasRef = useRef(null);
+  const streamRef = useRef(null);
+  const webcamSessionRef = useRef(0);
+  const monitoringActiveRef = useRef(false);
+  const selectedCameraIdRef = useRef(selectedCameraId);
+  const soundEnabledRef = useRef(soundEnabled);
 
+  useEffect(() => {
+    selectedCameraIdRef.current = selectedCameraId;
+  }, [selectedCameraId]);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  const appendStageLog = useCallback((stage, level = 'info') => {
+    const ts = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    if (level === 'error') {
+      console.error(`[SafeVision Live] ${stage}`);
+    } else {
+      console.info(`[SafeVision Live] ${stage}`);
+    }
+    setStageLogs((prev) => [...prev.slice(-19), { id: `${Date.now()}-${Math.random()}`, ts, stage, level }]);
+  }, []);
+
+  const clearTimersAndRequests = useCallback(() => {
+    if (captureTimerRef.current) {
+      clearTimeout(captureTimerRef.current);
+      clearInterval(captureTimerRef.current);
+      captureTimerRef.current = null;
+    }
+    if (readyPollRef.current) {
+      clearInterval(readyPollRef.current);
+      readyPollRef.current = null;
+    }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    inFlightRef.current = false;
+  }, []);
+
+  const clearOverlayCanvas = useCallback(() => {
+    const canvas = overlayCanvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }, []);
+
+  const stopWebcamStream = useCallback((logStop = false) => {
+    webcamSessionRef.current += 1;
+    monitoringActiveRef.current = false;
+    setMonitoringActive(false);
+    clearTimersAndRequests();
+
+    const activeStreams = new Set();
+    if (streamRef.current) activeStreams.add(streamRef.current);
+    if (webcamVideoRef.current?.srcObject) activeStreams.add(webcamVideoRef.current.srcObject);
+
+    activeStreams.forEach((stream) => {
+      try {
+        stream.getTracks().forEach((track) => {
+          track.onended = null;
+          track.stop();
+        });
+      } catch {
+        // Ignore already-stopped track errors
+      }
+    });
+
+    streamRef.current = null;
+    if (webcamVideoRef.current) {
+      webcamVideoRef.current.onloadedmetadata = null;
+      webcamVideoRef.current.onloadeddata = null;
+      webcamVideoRef.current.oncanplay = null;
+      webcamVideoRef.current.pause();
+      webcamVideoRef.current.srcObject = null;
+    }
+
+    setCameraConnected(false);
+    setVideoPlaying(false);
+    setAiStatus('IDLE');
+    setAiError('');
+    setFrameData(null);
+    clearOverlayCanvas();
+
+    if (logStop) {
+      appendStageLog('Monitoring stopped: webcam tracks stopped, video.srcObject=null, capture halted.');
+    }
+  }, [appendStageLog, clearOverlayCanvas, clearTimersAndRequests]);
+
+  const connectWebcamPreview = useCallback(async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const msg = 'Webcam API unavailable in this browser/origin (HTTPS or localhost required).';
+      setWebcamError(msg);
+      appendStageLog(`Camera error: ${msg}`, 'error');
+      return false;
+    }
+
+    // Cancel any previous pending connect attempt and clean old stream
+    stopWebcamStream(false);
+    const mySession = webcamSessionRef.current;
+    setWebcamError('');
+    setAiError('');
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+
+      // Effect unmounted or user stopped while permission dialog was open
+      if (mySession !== webcamSessionRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+
+      appendStageLog('1. Camera permission granted.');
+      appendStageLog('2. MediaStream created.');
+
+      streamRef.current = stream;
+      setCameraConnected(true);
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          if (mySession === webcamSessionRef.current) {
+            setCameraConnected(false);
+            setVideoPlaying(false);
+            monitoringActiveRef.current = false;
+            setMonitoringActive(false);
+            clearTimersAndRequests();
+            appendStageLog('Webcam hardware track ended unexpectedly.', 'error');
+          }
+        };
+      }
+
+      const vid = webcamVideoRef.current;
+      if (!vid) {
+        stream.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+        setCameraConnected(false);
+        appendStageLog('Video element ref was null during stream assignment.', 'error');
+        return false;
+      }
+
+      vid.srcObject = stream;
+      appendStageLog('3. Video element connected (video.srcObject assigned).');
+
+      await new Promise((resolve, reject) => {
+        if (vid.readyState >= 1) {
+          resolve();
+          return;
+        }
+        const onMeta = () => {
+          vid.removeEventListener('loadedmetadata', onMeta);
+          vid.removeEventListener('error', onErr);
+          resolve();
+        };
+        const onErr = () => {
+          vid.removeEventListener('loadedmetadata', onMeta);
+          vid.removeEventListener('error', onErr);
+          reject(new Error('Video element failed while loading webcam metadata.'));
+        };
+        vid.addEventListener('loadedmetadata', onMeta);
+        vid.addEventListener('error', onErr);
+      });
+
+      if (mySession !== webcamSessionRef.current) {
+        return false;
+      }
+      appendStageLog('4. Video metadata loaded.');
+
+      await vid.play();
+      if (mySession !== webcamSessionRef.current) {
+        return false;
+      }
+      appendStageLog('5. Video playback started.');
+
+      const hasDimensions = await new Promise((resolve) => {
+        if (vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) {
+          resolve(true);
+          return;
+        }
+        let attempts = 0;
+        readyPollRef.current = setInterval(() => {
+          attempts += 1;
+          if (mySession !== webcamSessionRef.current) {
+            clearInterval(readyPollRef.current);
+            readyPollRef.current = null;
+            resolve(false);
+          } else if (vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0) {
+            clearInterval(readyPollRef.current);
+            readyPollRef.current = null;
+            resolve(true);
+          } else if (attempts >= 30) {
+            clearInterval(readyPollRef.current);
+            readyPollRef.current = null;
+            resolve(false);
+          }
+        }, 100);
+      });
+
+      if (!hasDimensions || mySession !== webcamSessionRef.current) {
+        if (mySession === webcamSessionRef.current) {
+          const dimMsg = 'Webcam stream started with zero video dimensions (readyState < 2).';
+          setWebcamError(dimMsg);
+          appendStageLog(dimMsg, 'error');
+        }
+        return false;
+      }
+
+      setVideoPlaying(true);
+      appendStageLog(`Video dimensions verified (${vid.videoWidth}x${vid.videoHeight}). Live camera visible.`);
+      return true;
+    } catch (err) {
+      if (mySession === webcamSessionRef.current) {
+        const msg = err?.message || 'Camera permission denied or device unavailable.';
+        setWebcamError(msg);
+        setCameraConnected(false);
+        setVideoPlaying(false);
+        appendStageLog(`Camera initialization failed: ${msg}`, 'error');
+      }
+      return false;
+    }
+  }, [appendStageLog, clearTimersAndRequests, stopWebcamStream]);
+
+  // Switch between stream sources cleanly without resetting webcam when only camera metadata changes
   useEffect(() => {
     setVideoName(selectedVideo);
     setCurrentFrame(0);
     webcamFrameRef.current = 0;
-    setWebcamError('');
     setSelectedTrackKey(null);
+    setFrameData(null);
+    setAiError('');
+    setAiStatus('IDLE');
+    clearOverlayCanvas();
+
     if (activeStreamType === 'webcam') {
-      startWebcamStream();
-    } else {
-      stopWebcamStream();
-      fetchFrame(0, selectedVideo, customStreamUrl);
+      connectWebcamPreview();
+      return () => {
+        stopWebcamStream(false);
+      };
     }
-    return () => stopWebcamStream();
-  }, [selectedVideo, customStreamUrl, activeStreamType, selectedCameraId]);
 
-  useEffect(() => {
-    if (isPlaying) {
-      intervalRef.current = setInterval(() => {
-        if (document.hidden || inFlightRef.current) return;
-        if (activeStreamType === 'webcam') {
-          processWebcamFrame();
-        } else {
-          setCurrentFrame((prev) => {
-            const next = (prev + 1) % 80;
-            fetchFrame(next, videoName, customStreamUrl);
-            return next;
-          });
-        }
-      }, 450);
-    } else if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-    }
+    stopWebcamStream(false);
+    setCameraConnected(true);
+    setVideoPlaying(true);
+    setMonitoringActive(true);
+    monitoringActiveRef.current = true;
+
     return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
+      monitoringActiveRef.current = false;
+      clearTimersAndRequests();
     };
-  }, [isPlaying, videoName, customStreamUrl, activeStreamType, selectedCameraId]);
-
-  const startWebcamStream = async () => {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setWebcamError('Webcam unavailable in this browser context.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
-      if (webcamVideoRef.current) {
-        webcamVideoRef.current.srcObject = stream;
-        webcamVideoRef.current.onloadedmetadata = () => {
-          webcamVideoRef.current?.play().catch(() => {});
-        };
-        webcamVideoRef.current.onloadeddata = () => processWebcamFrame();
-      }
-    } catch (err) {
-      setWebcamError(err?.message || 'Camera permission denied or device unavailable.');
-    }
-  };
-
-  const stopWebcamStream = () => {
-    if (webcamVideoRef.current && webcamVideoRef.current.srcObject) {
-      webcamVideoRef.current.srcObject.getTracks().forEach((t) => t.stop());
-      webcamVideoRef.current.srcObject = null;
-    }
-  };
-
-  const processWebcamFrame = async () => {
-    if (!webcamVideoRef.current || !webcamVideoRef.current.srcObject || webcamVideoRef.current.readyState < 2 || webcamVideoRef.current.videoWidth === 0) return;
-    inFlightRef.current = true;
-    try {
-      const canvas = webcamCanvasRef.current || document.createElement('canvas');
-      canvas.width = webcamVideoRef.current.videoWidth || 640;
-      canvas.height = webcamVideoRef.current.videoHeight || 480;
-      canvas.getContext('2d').drawImage(webcamVideoRef.current, 0, 0, canvas.width, canvas.height);
-      const photoBase64 = canvas.toDataURL('image/jpeg', 0.8);
-      const frameIdx = webcamFrameRef.current;
-      webcamFrameRef.current = frameIdx + 1;
-      const res = await api.post('/analysis/video-frame/', {
-        photo_base64: photoBase64,
-        frame_num: frameIdx,
-        camera_id: selectedCameraId || undefined,
-        record_violations: true,
-      });
-      setCurrentFrame(frameIdx + 1);
-      setFrameData(res.data);
-      if (res.data.violations?.length > 0 && soundEnabled) {
-        playAlertSound();
-      }
-    } catch {
-      // Transient frame error ignored
-    } finally {
-      inFlightRef.current = false;
-    }
-  };
-
-  const fetchFrame = async (frameNum, vName, sUrl) => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    try {
-      const res = await api.post('/analysis/video-frame/', {
-        video_name: vName,
-        stream_url: sUrl,
-        frame_num: frameNum,
-        camera_id: selectedCameraId || undefined,
-        record_violations: true,
-      });
-      setFrameData(res.data);
-      if (res.data.violations?.length > 0 && soundEnabled && isPlaying) {
-        playAlertSound();
-      }
-    } catch (err) {
-      console.error('Frame fetch error:', err);
-    } finally {
-      inFlightRef.current = false;
-    }
-  };
+  }, [activeStreamType, selectedVideo, customStreamUrl]);
 
   const playAlertSound = () => {
     try {
@@ -167,6 +345,186 @@ export default function LiveVideoPlayer({
       osc.stop(audioCtx.currentTime + 0.15);
     } catch {
       // Audio fallback
+    }
+  };
+
+  const processWebcamFrame = useCallback(async () => {
+    const vid = webcamVideoRef.current;
+    if (!monitoringActiveRef.current || inFlightRef.current) return;
+    if (!vid || !vid.srcObject || vid.readyState < 2 || vid.videoWidth === 0 || vid.videoHeight === 0) return;
+
+    inFlightRef.current = true;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+    try {
+      const canvas = webcamCanvasRef.current || (webcamCanvasRef.current = document.createElement('canvas'));
+      canvas.width = vid.videoWidth;
+      canvas.height = vid.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+      const photoBase64 = canvas.toDataURL('image/jpeg', 0.8);
+
+      const frameIdx = webcamFrameRef.current;
+      webcamFrameRef.current = frameIdx + 1;
+      appendStageLog(`6. Frame captured (#${frameIdx}, ${canvas.width}x${canvas.height}).`);
+      appendStageLog(`7. Frame #${frameIdx} sent to backend AI pipeline.`);
+
+      const res = await api.post(
+        '/analysis/video-frame/',
+        {
+          photo_base64: photoBase64,
+          frame_num: frameIdx,
+          camera_id: selectedCameraIdRef.current || undefined,
+          record_violations: true,
+        },
+        { signal: controller.signal, timeout: 15000 }
+      );
+
+      if (!monitoringActiveRef.current) return;
+
+      const data = res.data;
+      setCurrentFrame(frameIdx + 1);
+      setFrameData(data);
+      setAiStatus('ACTIVE');
+      setAiError('');
+
+      const diag = data.stage_diagnostics || {};
+      appendStageLog(
+        `8-13. Backend AI ok: decode=${diag.frame_decoded || 'ok'}, yolo=${diag.yolo || 'ok'}, track=${diag.tracking || 'ok'}, face=${diag.face_recognition || 'skipped'}, ppe=${diag.ppe_evaluation || 'ok'}, db=${diag.violations_saved || 'none'}`
+      );
+
+      if (data.violations?.length > 0 && soundEnabledRef.current) {
+        playAlertSound();
+      }
+    } catch (err) {
+      if (!monitoringActiveRef.current || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
+        return;
+      }
+      const msg =
+        err?.response?.data?.error ||
+        err?.response?.data?.detail ||
+        (err?.code === 'ECONNABORTED' || err?.message?.includes('timeout') || err?.message?.includes('abort')
+          ? 'AI inference request timed out — live camera feed continues unaffected.'
+          : err?.message || 'AI frame processing error.');
+      setAiStatus('ERROR');
+      setAiError(msg);
+      appendStageLog(`AI frame error (video unaffected): ${msg}`, 'error');
+    } finally {
+      clearTimeout(timeoutId);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
+    }
+  }, [appendStageLog]);
+
+  const fetchFrame = async (frameNum, vName, sUrl) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    try {
+      const res = await api.post(
+        '/analysis/video-frame/',
+        {
+          video_name: vName,
+          stream_url: sUrl,
+          frame_num: frameNum,
+          camera_id: selectedCameraIdRef.current || undefined,
+          record_violations: true,
+        },
+        { signal: controller.signal, timeout: 15000 }
+      );
+      if (!monitoringActiveRef.current) return;
+      setFrameData(res.data);
+      setAiStatus('ACTIVE');
+      setAiError('');
+      if (res.data.violations?.length > 0 && soundEnabledRef.current) {
+        playAlertSound();
+      }
+    } catch (err) {
+      if (!monitoringActiveRef.current || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
+      const msg = err?.response?.data?.error || err?.message || 'Frame AI fetch failed';
+      setAiStatus('ERROR');
+      setAiError(msg);
+      appendStageLog(`Stream AI error: ${msg}`, 'error');
+    } finally {
+      if (abortControllerRef.current === controller) abortControllerRef.current = null;
+      inFlightRef.current = false;
+    }
+  };
+
+  // Sequential non-overlapping scheduler when monitoringActive === true
+  useEffect(() => {
+    if (!monitoringActive) {
+      clearTimersAndRequests();
+      return;
+    }
+
+    let cancelled = false;
+    const tick = async () => {
+      if (cancelled || !monitoringActiveRef.current) return;
+      if (!document.hidden && !inFlightRef.current) {
+        if (activeStreamType === 'webcam') {
+          await processWebcamFrame();
+        } else {
+          const next = (webcamFrameRef.current + 1) % 80;
+          webcamFrameRef.current = next;
+          setCurrentFrame(next);
+          await fetchFrame(next, videoName, customStreamUrl);
+        }
+      }
+      if (!cancelled && monitoringActiveRef.current) {
+        captureTimerRef.current = setTimeout(tick, 550);
+      }
+    };
+
+    tick();
+    return () => {
+      cancelled = true;
+      clearTimersAndRequests();
+    };
+  }, [monitoringActive, activeStreamType, videoName, customStreamUrl, clearTimersAndRequests, processWebcamFrame]);
+
+  const handleStartMonitoring = async () => {
+    setAiError('');
+    if (activeStreamType === 'webcam') {
+      const vid = webcamVideoRef.current;
+      const alreadyStreaming =
+        streamRef.current?.active &&
+        vid?.srcObject &&
+        vid.readyState >= 2 &&
+        vid.videoWidth > 0 &&
+        vid.videoHeight > 0;
+
+      if (!alreadyStreaming) {
+        const ok = await connectWebcamPreview();
+        if (!ok) return;
+      }
+      monitoringActiveRef.current = true;
+      setMonitoringActive(true);
+      appendStageLog('Monitoring started: capturing webcam frames for YOLO + ByteTrack + ArcFace + PPE.');
+    } else {
+      setCameraConnected(true);
+      setVideoPlaying(true);
+      monitoringActiveRef.current = true;
+      setMonitoringActive(true);
+      appendStageLog(`Monitoring started on ${activeStreamType} source.`);
+    }
+  };
+
+  const handleStopMonitoring = () => {
+    if (activeStreamType === 'webcam') {
+      stopWebcamStream(true);
+    } else {
+      monitoringActiveRef.current = false;
+      setMonitoringActive(false);
+      setVideoPlaying(false);
+      setAiStatus('IDLE');
+      clearTimersAndRequests();
+      appendStageLog('Monitoring stopped.');
     }
   };
 
@@ -200,11 +558,82 @@ export default function LiveVideoPlayer({
   const activeWorker =
     enrichedWorkers.find((w) => w.track_id === selectedTrackKey) || enrichedWorkers[0] || null;
 
+  // Render transparent live bounding boxes & PPE labels directly over the live <video> in webcam mode
+  useEffect(() => {
+    const canvas = overlayCanvasRef.current;
+    const vid = webcamVideoRef.current;
+    if (!canvas) return;
+
+    const ctx = canvas.getContext('2d');
+    if (activeStreamType !== 'webcam' || !monitoringActive || !frameData) {
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+
+    const cw = canvas.clientWidth || 640;
+    const ch = canvas.clientHeight || 360;
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+    }
+    ctx.clearRect(0, 0, cw, ch);
+
+    const srcW = frameData.frame_width || vid?.videoWidth || 640;
+    const srcH = frameData.frame_height || vid?.videoHeight || 480;
+    if (!srcW || !srcH) return;
+
+    // Account for CSS object-fit: contain scaling
+    const scale = Math.min(cw / srcW, ch / srcH);
+    const drawW = srcW * scale;
+    const drawH = srcH * scale;
+    const offsetX = (cw - drawW) / 2;
+    const offsetY = (ch - drawH) / 2;
+
+    enrichedWorkers.forEach((w) => {
+      if (!Array.isArray(w.box) || w.box.length !== 4) return;
+      const [bx1, by1, bx2, by2] = w.box;
+      const x = offsetX + bx1 * scale;
+      const y = offsetY + by1 * scale;
+      const bw = Math.max(8, (bx2 - bx1) * scale);
+      const bh = Math.max(8, (by2 - by1) * scale);
+
+      const stroke =
+        w.compliance_status === 'Compliant'
+          ? '#10b981'
+          : w.compliance_status === 'Non-Compliant'
+            ? '#f43f5e'
+            : '#f59e0b';
+
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(x, y, bw, bh);
+
+      const idLabel = w.worker_id ? `${w.track_id} | ${w.worker_name}` : `${w.track_id} | UNKNOWN WORKER`;
+      const ppeLine =
+        w.missing_ppe?.length > 0
+          ? `MISSING: ${w.missing_ppe.join(', ')}`
+          : w.compliance_status === 'Compliant'
+            ? 'PPE: COMPLIANT'
+            : 'PPE: CHECKING';
+
+      ctx.font = 'bold 12px Inter, sans-serif';
+      const topWidth = Math.max(ctx.measureText(idLabel).width, ctx.measureText(ppeLine).width) + 14;
+      const boxTop = Math.max(4, y - 38);
+
+      ctx.fillStyle = 'rgba(10, 15, 29, 0.88)';
+      ctx.fillRect(x, boxTop, topWidth, 34);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(idLabel, x + 7, boxTop + 14);
+      ctx.fillStyle = stroke;
+      ctx.fillText(ppeLine, x + 7, boxTop + 29);
+    });
+  }, [activeStreamType, monitoringActive, frameData, enrichedWorkers]);
+
   return (
     <div className="glass-panel" style={{ padding: 'clamp(1rem, 2.5vw, 1.5rem)', borderRadius: '20px' }}>
-      <div className="sv-page-header" style={{ marginBottom: '1rem' }}>
+      <div className="sv-page-header" style={{ marginBottom: '0.75rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-          <div className="pulse-dot-danger" />
+          <div className={monitoringActive ? 'pulse-dot-danger' : 'pulse-dot'} />
           <h3 style={{ fontSize: 'clamp(0.95rem, 2vw, 1.1rem)', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             Feed: <span style={{ color: 'var(--cyan-primary)', fontFamily: 'var(--font-mono)' }}>
               {cameraMetadata ? `${cameraMetadata.camera_id} (${cameraMetadata.zone})` : (activeStreamType === 'webcam' ? 'Live Webcam' : (customStreamUrl || videoName))}
@@ -217,15 +646,89 @@ export default function LiveVideoPlayer({
             {soundEnabled ? <Volume2 size={15} color="var(--amber-primary)" /> : <VolumeX size={15} />}
             <span className="sv-hide-mobile">{soundEnabled ? 'Audio On' : 'Muted'}</span>
           </button>
-          <button onClick={() => setIsPlaying(!isPlaying)} className="btn-primary" style={{ padding: '6px 14px', minHeight: '36px', fontSize: '0.8rem' }}>
-            {isPlaying ? <Pause size={15} /> : <Play size={15} />}
-            <span>{isPlaying ? 'Pause' : 'Resume'}</span>
-          </button>
-          <button onClick={() => { setIsPlaying(false); setCurrentFrame(0); webcamFrameRef.current = 0; }} className="btn-secondary" style={{ padding: '6px 10px', minHeight: '36px', fontSize: '0.8rem' }}>
-            <Square size={14} />
+
+          {activeStreamType === 'webcam' && !cameraConnected && (
+            <button onClick={() => connectWebcamPreview()} className="btn-secondary" style={{ padding: '6px 12px', minHeight: '36px', fontSize: '0.8rem' }}>
+              <Camera size={15} />
+              <span>Reconnect Camera</span>
+            </button>
+          )}
+
+          {!monitoringActive ? (
+            <button onClick={handleStartMonitoring} className="btn-primary" style={{ padding: '6px 14px', minHeight: '36px', fontSize: '0.8rem' }}>
+              <Play size={15} />
+              <span>Start Monitoring</span>
+            </button>
+          ) : (
+            <button
+              onClick={handleStopMonitoring}
+              className="btn-secondary"
+              style={{
+                padding: '6px 14px',
+                minHeight: '36px',
+                fontSize: '0.8rem',
+                borderColor: 'rgba(244, 63, 94, 0.5)',
+                color: 'var(--rose-primary)',
+              }}
+            >
+              <Square size={14} />
+              <span>Stop Monitoring</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => setShowDiagnosticsLog((prev) => !prev)}
+            className="btn-secondary"
+            title="Toggle Stage Diagnostics Log"
+            style={{ padding: '6px 10px', minHeight: '36px', fontSize: '0.78rem' }}
+          >
+            <Terminal size={15} />
           </button>
         </div>
       </div>
+
+      {/* Explicit Decoupled Live Status Bar */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '0.85rem' }}>
+        <span style={{ ...getStatusPillStyle(cameraConnected ? 'emerald' : 'muted'), padding: '4px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
+          CAMERA: {cameraConnected ? 'CONNECTED' : 'DISCONNECTED'}
+        </span>
+        <span style={{ ...getStatusPillStyle(videoPlaying ? 'emerald' : 'muted'), padding: '4px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
+          VIDEO: {videoPlaying ? 'PLAYING' : 'STOPPED'}
+        </span>
+        <span style={{ ...getStatusPillStyle(aiStatus === 'ACTIVE' ? 'emerald' : aiStatus === 'ERROR' ? 'rose' : 'muted'), padding: '4px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
+          AI PROCESSING: {aiStatus}
+        </span>
+        <span style={{ ...getStatusPillStyle(monitoringActive ? 'cyan' : 'muted'), padding: '4px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
+          MONITORING: {monitoringActive ? 'ACTIVE' : 'STOPPED'}
+        </span>
+      </div>
+
+      {/* AI Processing Error Banner (non-blocking — live camera video stays visible underneath) */}
+      {aiStatus === 'ERROR' && aiError && (
+        <div style={{
+          marginBottom: '0.85rem',
+          padding: '0.75rem 1rem',
+          borderRadius: '12px',
+          background: 'rgba(244, 63, 94, 0.12)',
+          border: '1px solid rgba(244, 63, 94, 0.35)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '10px',
+          fontSize: '0.8rem',
+          color: 'var(--rose-primary)',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <AlertTriangle size={17} style={{ flexShrink: 0 }} />
+            <span><strong>AI Processing Warning:</strong> {aiError}</span>
+          </div>
+          {monitoringActive && (
+            <span style={{ fontSize: '0.72rem', color: 'var(--text-dark-secondary)', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <RefreshCw size={12} /> Auto-retrying frames
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Honest Model Capability Notice if COCO weights lack native PPE classes */}
       {unsupportedPpe.length > 0 && (
@@ -250,7 +753,7 @@ export default function LiveVideoPlayer({
         </div>
       )}
 
-      {/* Main Stream Viewport: Renders Annotated Bounding Boxes for BOTH Prebuilt & Webcam */}
+      {/* Main Stream Viewport: Live <video> Always Visible + Transparent Overlay Canvas */}
       <div style={{
         position: 'relative',
         width: '100%',
@@ -262,36 +765,63 @@ export default function LiveVideoPlayer({
         border: '1px solid var(--border-dark)',
         display: 'flex',
         alignItems: 'center',
-        justifyContent: 'center'
+        justifyContent: 'center',
       }}>
+        {/* Unconditionally mounted video element for Webcam so srcObject assignment never sees null */}
+        <video
+          ref={webcamVideoRef}
+          autoPlay
+          playsInline
+          muted
+          style={{
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            display: activeStreamType === 'webcam' ? 'block' : 'none',
+            zIndex: 1,
+          }}
+        />
+
+        {/* Transparent Bounding-Box & PPE Overlay Canvas (never hides live video) */}
         {activeStreamType === 'webcam' && (
-          <video
-            ref={webcamVideoRef}
-            autoPlay
-            playsInline
-            muted
+          <canvas
+            ref={overlayCanvasRef}
             style={{
               position: 'absolute',
               inset: 0,
               width: '100%',
               height: '100%',
-              objectFit: 'contain',
-              opacity: frameData?.frame_b64 ? 0 : 1,
               pointerEvents: 'none',
+              zIndex: 3,
             }}
           />
         )}
 
-        {webcamError && activeStreamType === 'webcam' ? (
-          <div style={{ color: 'var(--rose-primary)', padding: '1.5rem', textAlign: 'center', fontSize: '0.88rem', fontWeight: 600 }}>
-            {webcamError}
-          </div>
+        {activeStreamType === 'webcam' ? (
+          webcamError ? (
+            <div style={{ position: 'relative', zIndex: 4, color: 'var(--rose-primary)', padding: '1.5rem', textAlign: 'center', fontSize: '0.88rem', fontWeight: 600 }}>
+              {webcamError}
+            </div>
+          ) : !cameraConnected ? (
+            <div style={{ position: 'relative', zIndex: 4, color: 'var(--text-dark-secondary)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px', padding: '1.5rem', textAlign: 'center' }}>
+              <Camera size={32} color="var(--text-dark-muted)" />
+              <p style={{ fontSize: '0.88rem', fontWeight: 600 }}>Webcam Stopped / Disconnected</p>
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-dark-muted)' }}>Click Start Monitoring or Reconnect Camera to resume live feed.</p>
+            </div>
+          ) : !videoPlaying ? (
+            <div style={{ position: 'relative', zIndex: 4, color: 'var(--text-dark-muted)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px', padding: '1rem', textAlign: 'center' }}>
+              <Activity className="animate-spin" size={30} color="var(--cyan-primary)" />
+              <p style={{ fontSize: '0.84rem' }}>Connecting webcam playback &amp; verifying video frames...</p>
+            </div>
+          ) : null
         ) : frameData?.frame_b64 ? (
           <img src={frameData.frame_b64} alt="Annotated AI Monitoring Stream" style={{ width: '100%', height: '100%', objectFit: 'contain', position: 'relative', zIndex: 2 }} />
         ) : (
           <div style={{ color: 'var(--text-dark-muted)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px', padding: '1rem', textAlign: 'center' }}>
             <Activity className="animate-spin" size={32} color="var(--cyan-primary)" />
-            <p style={{ fontSize: '0.85rem' }}>Initializing AI Safety Stream Pipeline...</p>
+            <p style={{ fontSize: '0.85rem' }}>{monitoringActive ? 'Initializing AI Safety Stream Pipeline...' : 'Monitoring Stopped.'}</p>
           </div>
         )}
 
@@ -460,11 +990,46 @@ export default function LiveVideoPlayer({
 
         <div style={{ padding: '0.8rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
           <p style={{ fontSize: '0.74rem', color: 'var(--text-dark-muted)' }}>Compliance DB Events</p>
-          <p style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--emerald-primary)' }}>
-            {frameData?.recorded_violations?.length ? `${frameData.recorded_violations.length} Event(s) Synced` : 'Monitoring'}
+          <p style={{ fontSize: '0.9rem', fontWeight: 700, color: monitoringActive ? 'var(--emerald-primary)' : 'var(--text-dark-secondary)' }}>
+            {frameData?.recorded_violations?.length ? `${frameData.recorded_violations.length} Event(s) Synced` : (monitoringActive ? 'Monitoring' : 'Stopped')}
           </p>
         </div>
       </div>
+
+      {/* Stage-by-Stage Pipeline Diagnostic Log */}
+      {showDiagnosticsLog && (
+        <div style={{
+          marginTop: '0.9rem',
+          padding: '0.85rem 1rem',
+          borderRadius: '12px',
+          background: 'rgba(2, 6, 23, 0.85)',
+          border: '1px solid var(--border-dark)',
+          fontFamily: 'var(--font-mono)',
+          fontSize: '0.74rem',
+        }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+            <strong style={{ color: 'var(--cyan-primary)' }}>LIVE MONITORING STAGE DIAGNOSTICS (Stages 1–13)</strong>
+            <button
+              type="button"
+              onClick={() => setStageLogs([])}
+              style={{ background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer', fontSize: '0.7rem' }}
+            >
+              Clear
+            </button>
+          </div>
+          {stageLogs.length === 0 ? (
+            <div style={{ color: 'var(--text-dark-muted)' }}>No pipeline events logged yet.</div>
+          ) : (
+            <div style={{ maxHeight: '160px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '3px' }}>
+              {stageLogs.map((entry) => (
+                <div key={entry.id} style={{ color: entry.level === 'error' ? 'var(--rose-primary)' : 'var(--text-dark-secondary)' }}>
+                  <span style={{ color: 'var(--text-dark-muted)' }}>[{entry.ts}]</span> {entry.stage}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
