@@ -282,7 +282,7 @@ class Violation(models.Model):
 
 class AISystemConfig(models.Model):
     processing_fps = models.IntegerField(default=10)
-    confidence_threshold = models.FloatField(default=0.50)
+    confidence_threshold = models.FloatField(default=0.35)
     frame_skip = models.IntegerField(default=2)
     face_recognition_threshold = models.FloatField(default=55.0)
     violation_cooldown_seconds = models.IntegerField(default=60)

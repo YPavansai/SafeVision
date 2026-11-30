@@ -389,7 +389,7 @@ export default function ImageAnalysisPage() {
                           <div key={part} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '5px 8px', borderRadius: '8px', background: 'rgba(0,0,0,0.2)' }}>
                             <span style={{ textTransform: 'capitalize', color: 'var(--text-dark-secondary)' }}>{part}</span>
                             <span className={`badge ${statusBadgeClass(info.status)}`} style={{ fontSize: '0.65rem', padding: '2px 7px' }}>
-                              {info.status}
+                              {info.display_status || info.status}
                             </span>
                           </div>
                         );

@@ -1194,8 +1194,10 @@ class FullCentralWorkerAndPPEMonitoringPipelineTestCase(TestCase):
         checks = {c['component']: c for c in data['checks']}
         self.assertEqual(len(checks), 14)
         self.assertIn('PPE Detection', checks)
-        # COCO yolov8n.pt lacks native helmet/vest/gloves/boots classes -> must report NOT CONFIGURED, never fake PASS
-        self.assertEqual(checks['PPE Detection']['status'], 'NOT CONFIGURED')
+        # ppe_yolov8.pt natively supports Helmet, Safety Vest, Gloves, and Boots (4/4 PPE classes) -> PASS
+        self.assertEqual(checks['PPE Detection']['status'], 'PASS')
+        self.assertEqual(checks['Missing PPE Evaluation']['status'], 'PASS')
+        self.assertEqual(checks['Violation Generation']['status'], 'PASS')
         self.assertEqual(checks['Worker-to-PPE Association']['status'], 'PASS')
         self.assertEqual(checks['Violation Database Storage']['status'], 'PASS')
         self.assertEqual(checks['Compliance Reports API']['status'], 'PASS')
@@ -1359,3 +1361,73 @@ class FullCentralWorkerAndPPEMonitoringPipelineTestCase(TestCase):
             self.assertEqual(rep_res.json()['report']['record_count'], 1)
         finally:
             processor.detector.supported_capabilities = orig_caps
+
+    def test_unmocked_real_ppe_evaluation_unknown_and_registered_workers(self):
+        """
+        Zero-mock end-to-end verification using real ppe_yolov8.pt + YuNet + ArcFace:
+        1) Unidentified worker still receives PRESENT/MISSING/UNKNOWN PPE evaluation & persists UNIDENTIFIED violations.
+        2) Registered worker receives real identity match + real PPE violations independently of face recognition.
+        """
+        unknown_img_path = 'media/images/real_construction_worker.jpg'
+        reg_img_path = 'media/worker_photos/WhatsApp_Image_2025-07-11_at_21.29.52_17af1a63.jpg'
+        if not (os.path.exists(unknown_img_path) and os.path.exists(reg_img_path)):
+            self.skipTest('Real construction/worker photos missing')
+
+        # 1) Unidentified worker via live video-frame endpoint (no face registered in DB)
+        unknown_img = cv2.imread(unknown_img_path)
+        vf_unknown = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({'photo_base64': self._to_b64(unknown_img), 'camera_id': 'CAM-E2E-PPE', 'frame_num': 0}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(vf_unknown.status_code, 200)
+        u_data = vf_unknown.json()
+        self.assertGreaterEqual(len(u_data['tracked_workers']), 1)
+        u_worker = u_data['tracked_workers'][0]
+        self.assertIsNone(u_worker.get('worker_id'))
+        self.assertEqual(u_worker['recognition_status'], 'UNKNOWN WORKER')
+        self.assertEqual(u_worker['compliance_status'], 'Non-Compliant')
+        self.assertEqual(u_worker['ppe']['vest'], 'PRESENT')
+        self.assertEqual(u_worker['ppe']['helmet'], 'MISSING')
+        self.assertEqual(u_worker['ppe']['gloves'], 'UNKNOWN')
+        self.assertEqual(u_worker['ppe']['boots'], 'UNKNOWN')
+        self.assertTrue(
+            Violation.objects.filter(worker_id_snapshot='UNIDENTIFIED', violation_type='Helmet Missing').exists()
+        )
+
+        # 2) Registered worker photo via live video-frame endpoint (real YOLO + real ArcFace)
+        w = Worker.objects.create(
+            worker_id='SV-E2E01',
+            full_name='Real E2E Worker',
+            phone_number='9123456780',
+            role='Technician',
+            department='Safety',
+            joining_date=date.today(),
+            is_active=True,
+        )
+        with open(reg_img_path, 'rb') as f:
+            enr = self.client.post(
+                f'/api/workers/{w.pk}/register_face/',
+                {'photos': [SimpleUploadedFile('e2e.jpg', f.read(), content_type='image/jpeg')]},
+                **self.auth,
+            )
+        self.assertEqual(enr.status_code, 200)
+
+        reg_img = cv2.imread(reg_img_path)
+        vf_reg = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({'photo_base64': self._to_b64(reg_img), 'camera_id': 'CAM-E2E-PPE', 'frame_num': 1}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(vf_reg.status_code, 200)
+        r_data = vf_reg.json()
+        self.assertGreaterEqual(len(r_data['tracked_workers']), 1)
+        r_worker = next((t for t in r_data['tracked_workers'] if t.get('worker_id') == 'SV-E2E01'), None)
+        self.assertIsNotNone(r_worker)
+        self.assertEqual(r_worker['compliance_status'], 'Non-Compliant')
+        self.assertEqual(r_worker['ppe']['helmet'], 'MISSING')
+        self.assertEqual(r_worker['ppe']['vest'], 'MISSING')
+        self.assertTrue(Violation.objects.filter(worker=w, violation_type='Helmet Missing').exists())
+        self.assertTrue(Violation.objects.filter(worker=w, violation_type='Vest Missing').exists())

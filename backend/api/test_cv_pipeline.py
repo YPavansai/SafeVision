@@ -18,75 +18,85 @@ class SafetyDetectionPipelineTestCase(TestCase):
         cls.processor = MediaProcessor()
 
     def test_model_loaded_and_classes_inspected(self):
-        """Verifies model loading, architecture class count, and capability mapping."""
+        """Verifies PPE model loading, architecture class count, and honest COCO-80 fallback reporting."""
         self.assertIsNotNone(self.detector.yolo, "YOLO model should be loaded")
         self.assertGreater(len(self.detector.model_classes), 0, "Model classes should be non-empty")
-        
-        # Verify genuine capabilities of yolov8n.pt (COCO-80)
-        self.assertTrue(self.detector.supported_capabilities['worker'], "Worker (Person) must be supported in COCO")
-        self.assertTrue(self.detector.supported_capabilities['machinery'], "Machinery (Truck/Car) must be supported in COCO")
-        
-        # Verify that unsupported classes are correctly identified as False in COCO-80
-        self.assertFalse(self.detector.supported_capabilities['helmet'], "Helmet is not in standard COCO-80")
-        self.assertFalse(self.detector.supported_capabilities['safety_vest'], "Safety Vest is not in standard COCO-80")
-        self.assertFalse(self.detector.supported_capabilities['gloves'], "Safety Gloves is not in standard COCO-80")
-        self.assertFalse(self.detector.supported_capabilities['boots'], "Safety Boots is not in standard COCO-80")
-        self.assertFalse(self.detector.supported_capabilities['fire'], "Fire is not in standard COCO-80")
-        self.assertFalse(self.detector.supported_capabilities['smoke'], "Smoke is not in standard COCO-80")
+
+        # Default SafeVision weights (ppe_yolov8.pt) must support Worker + all 4 PPE categories
+        self.assertEqual(self.detector.model_name, 'ppe_yolov8.pt')
+        self.assertTrue(self.detector.supported_capabilities['worker'], "Worker must be supported")
+        self.assertTrue(self.detector.supported_capabilities['helmet'], "Helmet must be supported in ppe_yolov8.pt")
+        self.assertTrue(self.detector.supported_capabilities['safety_vest'], "Safety Vest must be supported in ppe_yolov8.pt")
+        self.assertTrue(self.detector.supported_capabilities['gloves'], "Gloves must be supported in ppe_yolov8.pt")
+        self.assertTrue(self.detector.supported_capabilities['boots'], "Boots must be supported in ppe_yolov8.pt")
+
+        # Explicitly verify COCO-80 weights report unsupported PPE as False instead of faking support
+        coco_detector = SafetyYOLOv8Detector(model_name='yolov8n.pt')
+        self.assertTrue(coco_detector.supported_capabilities['worker'], "Worker (Person) must be supported in COCO")
+        self.assertTrue(coco_detector.supported_capabilities['machinery'], "Machinery (Truck/Car) must be supported in COCO")
+        self.assertFalse(coco_detector.supported_capabilities['helmet'], "Helmet is not in standard COCO-80")
+        self.assertFalse(coco_detector.supported_capabilities['safety_vest'], "Safety Vest is not in standard COCO-80")
+        self.assertFalse(coco_detector.supported_capabilities['gloves'], "Safety Gloves is not in standard COCO-80")
+        self.assertFalse(coco_detector.supported_capabilities['boots'], "Safety Boots is not in standard COCO-80")
 
     def test_real_worker_image_detection(self):
-        """Tests inference on actual construction worker photo without fabricated results."""
+        """Tests genuine PPE inference on real construction worker photo (vest present, helmet missing, no false gloves/boots)."""
         real_img_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'media', 'images', 'real_construction_worker.jpg')
         self.assertTrue(os.path.exists(real_img_path), "Sample real image should exist")
-        
+
         img = cv2.imread(real_img_path)
-        annotated_img, detections, violations, workers_analysis = self.detector.detect_image(img, confidence_threshold=0.40)
-        
-        # Genuine YOLOv8n detects 'person' mapped to 'Worker'
+        annotated_img, detections, violations, workers_analysis = self.detector.detect_image(img, confidence_threshold=0.35)
+
         worker_dets = [d for d in detections if d['label'] == 'Worker']
-        self.assertGreater(len(worker_dets), 0, "YOLOv8n must detect worker on real construction photo")
-        self.assertGreaterEqual(worker_dets[0]['confidence'], 40.0, "Confidence should meet threshold")
-        
-        # Ensure no unsupported violations (gloves, boots, fire) are fabricated
-        fabricated_violations = [v for v in violations if v['type'] in ['Gloves Missing', 'Boots Missing', 'Fire Hazard']]
-        self.assertEqual(len(fabricated_violations), 0, "Detector must never fabricate violations for unsupported classes")
+        self.assertGreater(len(worker_dets), 0, "PPE YOLO must detect worker on real construction photo")
+        self.assertGreaterEqual(worker_dets[0]['confidence'], 35.0, "Confidence should meet threshold")
+        self.assertGreaterEqual(len(workers_analysis), 1)
+
+        lead = workers_analysis[0]
+        self.assertEqual(lead['compliance_status'], 'Non-Compliant')
+        self.assertEqual(lead['ppe']['vest']['display_status'], 'PRESENT')
+        self.assertEqual(lead['ppe']['helmet']['display_status'], 'MISSING')
+        # Upper-body photo with explicit negative model cues: no false Gloves/Boots Missing alarm
+        self.assertEqual(lead['ppe']['gloves']['display_status'], 'UNKNOWN')
+        self.assertEqual(lead['ppe']['boots']['display_status'], 'UNKNOWN')
+
+        violation_types = [v['type'] for v in violations]
+        self.assertIn('Helmet Missing', violation_types)
+        self.assertNotIn('Gloves Missing', violation_types)
+        self.assertNotIn('Boots Missing', violation_types)
+        self.assertNotIn('Fire Hazard', violation_types)
 
     def test_ppe_to_worker_association_algorithm(self):
         """Tests the anatomical PPE-to-worker association logic directly."""
         img_shape = (600, 800)
-        
+
         # Mock Worker: center of image [x1, y1, x2, y2]
         workers = [
             {'box': [300, 100, 500, 500], 'confidence': 92.0, 'label': 'Worker'}
         ]
-        
-        # Mock PPE items:
-        # Helmet in head region [350, 90, 450, 180] -> center (400, 135) is inside head region [280, 80, 520, 228]
-        # Safety Vest in torso region [320, 220, 480, 420] -> center (400, 320) is inside torso region
+
+        # Mock full PPE set aligned to worker anatomy
         ppe_items = [
             {'box': [350, 90, 450, 180], 'confidence': 95.0, 'label': 'Helmet'},
-            {'box': [320, 220, 480, 420], 'confidence': 91.0, 'label': 'Safety Vest'}
+            {'box': [320, 220, 480, 420], 'confidence': 91.0, 'label': 'Safety Vest'},
+            {'box': [285, 290, 330, 350], 'confidence': 88.0, 'label': 'Gloves'},
+            {'box': [340, 420, 460, 500], 'confidence': 89.0, 'label': 'Boots'},
         ]
-        
-        # Temporarily enable capability flags to test association logic
+
         orig_caps = dict(self.detector.supported_capabilities)
-        self.detector.supported_capabilities['helmet'] = True
-        self.detector.supported_capabilities['safety_vest'] = True
-        
+        self.detector.supported_capabilities.update({'helmet': True, 'safety_vest': True, 'gloves': True, 'boots': True})
+
         try:
             analyzed = self.detector.associate_ppe_to_workers(workers, ppe_items, img_shape)
             self.assertEqual(len(analyzed), 1)
             w = analyzed[0]
-            
-            # Check Helmet matched
+
             self.assertEqual(w['ppe']['helmet']['status'], 'Compliant')
             self.assertEqual(w['ppe']['helmet']['detection']['box'], [350, 90, 450, 180])
-            
-            # Check Vest matched
             self.assertEqual(w['ppe']['vest']['status'], 'Compliant')
             self.assertEqual(w['ppe']['vest']['detection']['box'], [320, 220, 480, 420])
-            
-            # Overall compliance
+            self.assertEqual(w['ppe']['gloves']['status'], 'Compliant')
+            self.assertEqual(w['ppe']['boots']['status'], 'Compliant')
             self.assertEqual(w['compliance_status'], 'Compliant')
         finally:
             self.detector.supported_capabilities = orig_caps
@@ -104,7 +114,7 @@ class SafetyDetectionPipelineTestCase(TestCase):
         ppe_items = []
         
         orig_caps = dict(self.detector.supported_capabilities)
-        self.detector.supported_capabilities['helmet'] = True
+        self.detector.supported_capabilities.update({'helmet': True, 'safety_vest': False, 'gloves': False, 'boots': False})
         
         try:
             analyzed = self.detector.associate_ppe_to_workers(workers, ppe_items, img_shape)
@@ -140,7 +150,7 @@ class SafetyDetectionPipelineTestCase(TestCase):
         ]
         
         orig_caps = dict(self.detector.supported_capabilities)
-        self.detector.supported_capabilities['helmet'] = True
+        self.detector.supported_capabilities.update({'helmet': True, 'safety_vest': False, 'gloves': False, 'boots': False})
         
         try:
             analyzed = self.detector.associate_ppe_to_workers(workers, ppe_items, img_shape)

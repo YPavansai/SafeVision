@@ -27,14 +27,14 @@ class SafetyYOLOv8Detector:
     """
 
     WORKER_NAMES = {'person', 'human', 'worker', 'pedestrian'}
-    HELMET_NAMES = {'helmet', 'hard hat', 'hardhat', 'safety helmet', 'safety-helmet', 'safety_helmet'}
+    HELMET_NAMES = {'helmet', 'hard hat', 'hard_hat', 'hardhat', 'safety helmet', 'safety-helmet', 'safety_helmet'}
     VEST_NAMES = {'vest', 'safety vest', 'safety-vest', 'safety_vest', 'reflective vest', 'high-vis vest', 'high-visibility vest'}
     GLOVES_NAMES = {'glove', 'gloves', 'safety glove', 'safety gloves', 'safety-gloves', 'work glove', 'work gloves', 'protective gloves'}
     BOOTS_NAMES = {'boot', 'boots', 'shoe', 'shoes', 'safety boot', 'safety boots', 'safety-boots', 'work boot', 'work boots', 'steel-toe boot', 'steel-toe boots'}
     NO_HELMET_NAMES = {'no-hardhat', 'no hardhat', 'no-helmet', 'no helmet', 'no_helmet', 'without_helmet', 'head'}
     NO_VEST_NAMES = {'no-safety vest', 'no safety vest', 'no-vest', 'no vest', 'no_vest', 'without_vest'}
-    NO_GLOVES_NAMES = {'no-gloves', 'no gloves', 'no_gloves', 'no-safety gloves'}
-    NO_BOOTS_NAMES = {'no-boots', 'no boots', 'no_boots', 'no-safety boots'}
+    NO_GLOVES_NAMES = {'no-glove', 'no-gloves', 'no gloves', 'no_gloves', 'no-safety gloves'}
+    NO_BOOTS_NAMES = {'no-boot', 'no-boots', 'no boots', 'no_boots', 'no-safety boots'}
     MACHINERY_NAMES = {'truck', 'car', 'bus', 'train', 'machinery', 'excavator', 'crane', 'forklift', 'bulldozer', 'tractor', 'cement mixer'}
     FIRE_NAMES = {'fire', 'flame', 'blaze'}
     SMOKE_NAMES = {'smoke'}
@@ -72,7 +72,7 @@ class SafetyYOLOv8Detector:
         self.class_map = {}
         self.negative_class_map = {}
         self.init_error = None
-        self.imgsz = int(os.environ.get('AI_IMAGE_SIZE', 480))
+        self.imgsz = int(os.environ.get('AI_IMAGE_SIZE', 640))
         self.max_dim = int(os.environ.get('AI_MAX_IMAGE_DIM', 1280))
         self.supported_capabilities = {
             'worker': False,
@@ -195,13 +195,16 @@ class SafetyYOLOv8Detector:
         if not acquired:
             raise TimeoutError("AI inference queue is busy. Please retry shortly.")
 
+        infer_conf = min(0.28, float(confidence_threshold))
+        ppe_conf_threshold = min(0.30, float(confidence_threshold))
+
         try:
             import torch
             with torch.no_grad():
                 results = self.yolo(
                     image_np,
                     verbose=False,
-                    conf=confidence_threshold,
+                    conf=infer_conf,
                     imgsz=self.imgsz,
                     device=self.device,
                 )[0]
@@ -223,6 +226,11 @@ class SafetyYOLOv8Detector:
                     label = self.negative_class_map[cls_id]
                 else:
                     label = results.names[cls_id].capitalize()
+
+                is_ppe_signal = label in ('Helmet', 'Safety Vest', 'Gloves', 'Boots') or label.startswith('NO-')
+                required_conf = ppe_conf_threshold if is_ppe_signal else float(confidence_threshold)
+                if conf < required_conf:
+                    continue
 
                 raw_detections.append({
                     'cls_id': cls_id,
@@ -331,6 +339,14 @@ class SafetyYOLOv8Detector:
             explicit_no_gloves = self._find_best_match(hands_region, neg_gloves)
             explicit_no_boots = self._find_best_match(feet_region, neg_boots)
 
+            explicit_neg_labels = set(self.negative_class_map.values())
+            explicit_neg_trained_map = {
+                'helmet': 'NO-Helmet' in explicit_neg_labels,
+                'safety_vest': 'NO-Safety Vest' in explicit_neg_labels,
+                'gloves': 'NO-Gloves' in explicit_neg_labels,
+                'boots': 'NO-Boots' in explicit_neg_labels,
+            }
+
             worker_ppe = {}
 
             def _eval_part(cap_key, matched_pos, matched_neg, region, truncated, item_label):
@@ -360,6 +376,13 @@ class SafetyYOLOv8Detector:
                         'status': 'Uncertain',
                         'display_status': 'UNKNOWN',
                         'detail': 'Region hidden, truncated, or occluded — cannot evaluate reliably',
+                        'detection': None,
+                    }
+                if cap_key in ('gloves', 'boots') and explicit_neg_trained_map.get(cap_key, False):
+                    return {
+                        'status': 'Uncertain',
+                        'display_status': 'UNKNOWN',
+                        'detail': f"{item_label} visibility uncertain — neither worn nor missing cue detected",
                         'detection': None,
                     }
                 return {
