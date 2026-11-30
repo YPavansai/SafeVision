@@ -14,7 +14,7 @@ from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import IntegrityError, OperationalError, transaction
 from django.db.models import Avg, Count, Q
 from django.db.models.functions import TruncDate
 from django.utils import timezone
@@ -105,11 +105,46 @@ def _paginate_if_requested(request, queryset, serializer_cls, default_page_size=
     })
 
 
+def _run_attendance_transaction(worker, today, attendance_type, defaults, callback):
+    """Runs an atomic select_for_update attendance mutation safely without MySQL gap-lock deadlocks."""
+    last_exc = None
+    for attempt in range(4):
+        try:
+            if attendance_type == 'entry':
+                try:
+                    Attendance.objects.get_or_create(worker=worker, date=today, defaults=defaults)
+                except IntegrityError:
+                    pass
+            with transaction.atomic():
+                att = Attendance.objects.select_for_update().filter(worker=worker, date=today).first()
+                return callback(att)
+        except OperationalError as exc:
+            last_exc = exc
+            time.sleep(0.02 * (attempt + 1))
+    raise last_exc
+
+
 def _resolve_camera(request):
     camera_id = request.data.get('camera_id') or request.query_params.get('camera_id')
     if not camera_id:
         return None
     return Camera.objects.filter(camera_id=str(camera_id).strip()).first()
+
+
+def _save_evidence_snapshot(frame_np, vio_id):
+    """Persists an annotated JPEG evidence snapshot under media/violations/ and returns its media URL."""
+    if frame_np is None or frame_np.size == 0:
+        return ''
+    try:
+        vio_dir = os.path.join(settings.MEDIA_ROOT, 'violations')
+        os.makedirs(vio_dir, exist_ok=True)
+        fname = f"{vio_id}.jpg"
+        fpath = os.path.join(vio_dir, fname)
+        cv2.imwrite(fpath, frame_np, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        return f"{settings.MEDIA_URL}violations/{fname}"
+    except Exception as exc:
+        logger.warning("Failed to save violation evidence snapshot: %s", exc)
+        return ''
 
 
 def _create_violation_with_cooldown(
@@ -124,13 +159,19 @@ def _create_violation_with_cooldown(
     confidence_score=90.0,
     description='',
     evidence_image_path='',
+    evidence_frame=None,
     cooldown_seconds=60,
+    session_event_key=None,
 ):
     """
-    Atomically logs a deduplicated Violation + Notification, preserving historical
-    worker and camera location snapshots and suppressing duplicate frame spam.
+    Atomically logs or extends a grouped Violation + Notification event.
+    - While the same continuous violation persists, updates end_time, duration_seconds,
+      and peak confidence without creating duplicate DB rows.
+    - If a session_event_key closes when the worker becomes compliant, the next
+      violation starts a new Violation record.
     """
-    cutoff = timezone.now() - timedelta(seconds=max(5, int(cooldown_seconds)))
+    now = timezone.now()
+    cutoff = now - timedelta(seconds=max(5, int(cooldown_seconds)))
     w_id_snap = worker.worker_id if worker else 'UNIDENTIFIED'
     w_name_snap = worker.full_name if worker else 'UNIDENTIFIED'
     emp_snap = (worker.employee_number or worker.worker_id) if worker else ''
@@ -142,25 +183,46 @@ def _create_violation_with_cooldown(
     floor = camera.floor if camera else ''
     zone = camera.zone if camera else ''
 
-    with transaction.atomic():
-        dedup_qs = Violation.objects.select_for_update().filter(
-            violation_type=violation_type,
-            camera_id_snapshot=cam_id_snap,
-            timestamp__gte=cutoff,
-        )
-        if worker:
-            dedup_qs = dedup_qs.filter(worker=worker)
-        elif tracking_id:
-            dedup_qs = dedup_qs.filter(worker__isnull=True, tracking_id=tracking_id)
-        else:
-            dedup_qs = dedup_qs.filter(worker__isnull=True, source_file=source_file)
+    active_vio_pk = cache.get(session_event_key) if session_event_key else None
 
-        existing = dedup_qs.first()
+    with transaction.atomic():
+        existing = None
+        if active_vio_pk:
+            existing = Violation.objects.select_for_update().filter(pk=active_vio_pk, status='Pending').first()
+        if existing is None:
+            dedup_qs = Violation.objects.select_for_update().filter(
+                violation_type=violation_type,
+                camera_id_snapshot=cam_id_snap,
+                timestamp__gte=cutoff,
+            )
+            if worker:
+                dedup_qs = dedup_qs.filter(worker=worker)
+            elif tracking_id:
+                dedup_qs = dedup_qs.filter(worker__isnull=True, tracking_id=tracking_id)
+            else:
+                dedup_qs = dedup_qs.filter(worker__isnull=True, source_file=source_file)
+            existing = dedup_qs.first()
+
         if existing:
+            start_ref = existing.start_time or existing.timestamp
+            existing.end_time = now
+            existing.duration_seconds = round(max(0.0, (now - start_ref).total_seconds()), 1)
+            existing.confidence_score = max(float(existing.confidence_score or 0.0), round(float(confidence_score), 1))
+            if worker and not existing.worker_id:
+                existing.worker = worker
+                existing.worker_id_snapshot = w_id_snap
+                existing.worker_name_snapshot = w_name_snap
+                existing.employee_number_snapshot = emp_snap
+            existing.save()
+            if session_event_key:
+                cache.set(session_event_key, existing.pk, timeout=max(30, int(cooldown_seconds)))
             return existing, False
 
+        vio_code = f"VIO-{uuid.uuid4().hex[:8].upper()}"
+        ev_path = evidence_image_path or (_save_evidence_snapshot(evidence_frame, vio_code) if evidence_frame is not None else '')
+
         vio = Violation.objects.create(
-            violation_id=f"VIO-{uuid.uuid4().hex[:8].upper()}",
+            violation_id=vio_code,
             worker=worker,
             worker_id_snapshot=w_id_snap,
             worker_name_snapshot=w_name_snap,
@@ -177,12 +239,18 @@ def _create_violation_with_cooldown(
             zone=zone,
             source_file=sanitize_text(source_file, max_len=250),
             source_type=sanitize_text(source_type, max_len=50),
+            start_time=now,
+            end_time=now,
+            duration_seconds=0.0,
             confidence_score=round(float(confidence_score), 1),
             tracking_id=tracking_id,
-            evidence_image_path=evidence_image_path,
+            evidence_image_path=ev_path,
             status='Pending',
             review_status='Pending Review',
         )
+
+        if session_event_key:
+            cache.set(session_event_key, vio.pk, timeout=max(30, int(cooldown_seconds)))
 
         loc_str = f" at {site_id} / {zone} ({cam_id_snap})" if cam_id_snap else f" on {source_file}"
         Notification.objects.create(
@@ -606,17 +674,12 @@ def mark_face_attendance(request):
         today = timezone.localdate()
         now = timezone.now()
         cam_id_snap = camera.camera_id if camera else ''
+        defaults = {
+            'worker_name_snapshot': matched_worker.full_name,
+            'employee_number_snapshot': matched_worker.employee_number or matched_worker.worker_id,
+        }
 
-        with transaction.atomic():
-            attendance, _ = Attendance.objects.select_for_update().get_or_create(
-                worker=matched_worker,
-                date=today,
-                defaults={
-                    'worker_name_snapshot': matched_worker.full_name,
-                    'employee_number_snapshot': matched_worker.employee_number or matched_worker.worker_id,
-                },
-            )
-
+        def _mutate_face_att(attendance):
             if attendance_type == 'entry':
                 if attendance.entry_time and attendance.status in ['Present', 'Completed']:
                     return Response({
@@ -629,13 +692,15 @@ def mark_face_attendance(request):
 
                 attendance.entry_time = now
                 attendance.status = 'Present'
+                attendance.attendance_mode = 'Automatic'
+                attendance.marked_by = request.user.username
                 attendance.entry_camera = camera
                 attendance.entry_camera_id_snapshot = cam_id_snap
                 attendance.entry_confidence = round(float(score), 1)
                 attendance.save()
                 msg = f"Check-In Successful for {matched_worker.full_name} ({matched_worker.worker_id})"
             else:
-                if not attendance.entry_time:
+                if attendance is None or not attendance.entry_time:
                     return Response({
                         'error': f'No active entry session found today for {matched_worker.full_name}. Check-in is required before check-out.'
                     }, status=400)
@@ -657,6 +722,8 @@ def mark_face_attendance(request):
                 duration = (now - attendance.entry_time).total_seconds() / 3600.0
                 attendance.total_hours = round(max(0.01, duration), 2)
                 attendance.status = 'Completed'
+                attendance.attendance_mode = 'Automatic'
+                attendance.marked_by = request.user.username
                 attendance.exit_camera = camera
                 attendance.exit_camera_id_snapshot = cam_id_snap
                 attendance.exit_confidence = round(float(score), 1)
@@ -664,6 +731,13 @@ def mark_face_attendance(request):
                 hrs = int(attendance.total_hours)
                 mins = int((attendance.total_hours - hrs) * 60)
                 msg = f"Check-Out Successful for {matched_worker.full_name}. Shift Duration: {hrs}h {mins}m"
+
+            return (msg, attendance)
+
+        outcome = _run_attendance_transaction(matched_worker, today, attendance_type, defaults, _mutate_face_att)
+        if isinstance(outcome, Response):
+            return outcome
+        msg, attendance = outcome
 
         _invalidate_dashboard_cache()
         return Response({
@@ -684,6 +758,114 @@ def mark_face_attendance(request):
 
 
 mark_face_attendance.throttle_scope = 'ai_inference'
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAdminUser])
+def mark_manual_attendance(request):
+    """
+    Manual Administrator Worker Selection Attendance Endpoint.
+    Completely independent of camera & face detection; strictly uses the selected
+    registered Worker DB ID (`worker_pk`) or unique `worker_id`.
+    """
+    worker_pk = request.data.get('worker_pk') or request.data.get('worker')
+    worker_code = request.data.get('worker_id')
+    attendance_type = str(request.data.get('type', 'entry')).strip().lower()
+    camera = _resolve_camera(request)
+
+    if attendance_type not in ('entry', 'exit'):
+        return Response({'error': "Attendance action type must be 'entry' or 'exit'."}, status=400)
+
+    if not worker_pk and not worker_code:
+        return Response({'error': 'Please select a registered worker.'}, status=400)
+
+    worker = None
+    if worker_pk is not None and str(worker_pk).strip() != '':
+        try:
+            pk_int = int(worker_pk)
+        except (TypeError, ValueError):
+            return Response({'error': 'Invalid worker database ID.'}, status=400)
+        worker = Worker.objects.filter(pk=pk_int).first()
+    elif worker_code:
+        worker = Worker.objects.filter(worker_id=str(worker_code).strip()).first()
+
+    if worker is None:
+        return Response({'error': 'Selected worker is not registered in the database.'}, status=404)
+    if not worker.is_active:
+        return Response({'error': f'Worker {worker.full_name} ({worker.worker_id}) is deactivated and cannot log attendance.'}, status=400)
+
+    if request.data.get('camera_id') and camera is None:
+        return Response({'error': f"Camera '{request.data.get('camera_id')}' is not registered."}, status=404)
+
+    today = timezone.localdate()
+    now = timezone.now()
+    cam_id_snap = camera.camera_id if camera else 'ADMIN-MANUAL'
+    defaults = {
+        'worker_name_snapshot': worker.full_name,
+        'employee_number_snapshot': worker.employee_number or worker.worker_id,
+        'attendance_mode': 'Manual',
+        'marked_by': request.user.username,
+    }
+
+    def _mutate_manual_att(attendance):
+        if attendance_type == 'entry':
+            if attendance.entry_time and attendance.status in ['Present', 'Completed']:
+                return Response({
+                    'error': f'Worker {worker.worker_id} ({worker.full_name}) is already checked in today.',
+                    'already_checked_in': True,
+                    'attendance': AttendanceSerializer(attendance).data,
+                }, status=400)
+
+            attendance.entry_time = now
+            attendance.status = 'Present'
+            attendance.attendance_mode = 'Manual'
+            attendance.marked_by = request.user.username
+            attendance.entry_camera = camera
+            attendance.entry_camera_id_snapshot = cam_id_snap
+            attendance.worker_name_snapshot = worker.full_name
+            attendance.employee_number_snapshot = worker.employee_number or worker.worker_id
+            attendance.save()
+            msg = f"Manual Check-In recorded for {worker.full_name} ({worker.worker_id}) by {request.user.username}."
+        else:
+            if attendance is None or not attendance.entry_time:
+                return Response({
+                    'error': f'Cannot check out {worker.full_name} ({worker.worker_id}): no active check-in session found today.'
+                }, status=400)
+            if attendance.status == 'Completed' and attendance.exit_time:
+                return Response({
+                    'error': f'Worker {worker.worker_id} ({worker.full_name}) has already checked out today.',
+                    'already_checked_out': True,
+                    'attendance': AttendanceSerializer(attendance).data,
+                }, status=400)
+
+            attendance.exit_time = now
+            duration = (now - attendance.entry_time).total_seconds() / 3600.0
+            attendance.total_hours = round(max(0.01, duration), 2)
+            attendance.status = 'Completed'
+            attendance.attendance_mode = 'Manual'
+            attendance.marked_by = request.user.username
+            attendance.exit_camera = camera
+            attendance.exit_camera_id_snapshot = cam_id_snap
+            attendance.save()
+            hrs = int(attendance.total_hours)
+            mins = int((attendance.total_hours - hrs) * 60)
+            msg = f"Manual Check-Out recorded for {worker.full_name} ({worker.worker_id}). Shift Duration: {hrs}h {mins}m"
+
+        return (msg, attendance)
+
+    outcome = _run_attendance_transaction(worker, today, attendance_type, defaults, _mutate_manual_att)
+    if isinstance(outcome, Response):
+        return outcome
+    msg, attendance = outcome
+
+    _invalidate_dashboard_cache()
+    return Response({
+        'message': msg,
+        'attendance_mode': 'Manual',
+        'marked_by': request.user.username,
+        'worker': WorkerSerializer(worker).data,
+        'attendance': AttendanceSerializer(attendance).data,
+    }, status=200)
 
 
 @api_view(['GET'])
@@ -932,7 +1114,7 @@ def analyze_video_frame(request):
     video_name = request.data.get('video_name', 'construction_1.mp4')
     stream_url = request.data.get('stream_url')
     camera = _resolve_camera(request)
-    record_violations = str(request.data.get('record_violations', 'true' if camera else 'false')).lower() in ('true', '1', 'yes')
+    record_violations = str(request.data.get('record_violations', 'true')).lower() in ('true', '1', 'yes')
 
     try:
         frame_num = max(0, int(request.data.get('frame_num', 0)))
@@ -989,12 +1171,17 @@ def analyze_video_frame(request):
     frame_b64 = base64.b64encode(buffer).decode('utf-8')
 
     recorded_violations = []
+    # Track event lifecycle: clear active event keys for tracked workers who became compliant
+    active_violation_keys = set()
     if record_violations and res.get('violations'):
         for v in res['violations']:
             w_obj = Worker.objects.filter(pk=v.get('worker_pk')).first() if v.get('worker_pk') else None
             v_type = v.get('type', 'Helmet Missing')
             if v_type not in dict(Violation.VIOLATION_TYPES):
                 v_type = 'Fire Hazard' if 'Fire' in v_type or 'Smoke' in v_type else 'Helmet Missing'
+            actor_key = w_obj.worker_id if w_obj else (v.get('tracking_id') or 'SITE')
+            ev_cache_key = f"vio_ev:{session_key}:{actor_key}:{v_type}"
+            active_violation_keys.add(ev_cache_key)
             vio_obj, created = _create_violation_with_cooldown(
                 violation_type=v_type,
                 severity=v.get('severity', 'High'),
@@ -1005,10 +1192,23 @@ def analyze_video_frame(request):
                 source_type='Live CCTV Monitor',
                 confidence_score=v.get('confidence', 90.0),
                 description=v.get('detail', ''),
+                evidence_frame=res['annotated_frame'],
                 cooldown_seconds=cooldown_secs,
+                session_event_key=ev_cache_key,
             )
-            if created:
-                recorded_violations.append(vio_obj.violation_id)
+            recorded_violations.append({
+                'violation_id': vio_obj.violation_id,
+                'created': created,
+                'duration_seconds': vio_obj.duration_seconds,
+            })
+
+    # If tracked workers exist without a specific violation type, reset lifecycle key so re-offense starts new event
+    for tw in res.get('tracked_workers', []):
+        actor_key = tw.get('worker_id') or tw.get('track_id')
+        for v_type in ('Helmet Missing', 'Safety Vest Missing', 'Gloves Missing', 'Boots Missing'):
+            k = f"vio_ev:{session_key}:{actor_key}:{v_type}"
+            if k not in active_violation_keys:
+                cache.delete(k)
 
     return Response({
         'frame_b64': f"data:image/jpeg;base64,{frame_b64}",
@@ -1016,6 +1216,10 @@ def analyze_video_frame(request):
         'camera_location': camera.location_snapshot() if camera else None,
         'detections': res['detections'],
         'violations': res['violations'],
+        'workers_analysis': res['workers_analysis'],
+        'summary': res['summary'],
+        'model_capabilities': res['model_capabilities'],
+        'model_info': res['model_info'],
         'recorded_violations': recorded_violations,
         'tracked_workers': res['tracked_workers'],
         'active_worker_count': res['active_worker_count'],
@@ -1343,7 +1547,7 @@ def generate_report(request):
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
 
     if report_type == 'daily_attendance':
-        headers = ['Worker ID', 'Employee No', 'Name', 'Date', 'Entry Time', 'Exit Time', 'Entry Cam', 'Exit Cam', 'Total Hours', 'Status']
+        headers = ['Worker ID', 'Employee No', 'Name', 'Date', 'Entry Time', 'Exit Time', 'Mode', 'Marked By', 'Entry Cam', 'Exit Cam', 'Total Hours', 'Status']
         records = [
             [
                 att.worker.worker_id,
@@ -1352,6 +1556,8 @@ def generate_report(request):
                 str(att.date),
                 att.entry_time.strftime('%H:%M:%S') if att.entry_time else 'N/A',
                 att.exit_time.strftime('%H:%M:%S') if att.exit_time else 'N/A',
+                att.attendance_mode,
+                att.marked_by or '-',
                 att.entry_camera_id_snapshot or '-',
                 att.exit_camera_id_snapshot or '-',
                 att.total_hours,
@@ -1370,18 +1576,29 @@ def generate_report(request):
             for w in Worker.objects.all()
         ]
     else:
-        headers = ['Violation ID', 'Worker Name', 'Type', 'Severity', 'Site', 'Zone', 'Camera', 'Confidence', 'Timestamp', 'Review Status']
+        headers = [
+            'Violation ID', 'Worker ID', 'Worker Name', 'Employee No', 'Violation Category',
+            'Description', 'Site', 'Building', 'Floor', 'Zone', 'Camera', 'Tracking ID',
+            'Confidence', 'Date', 'Time', 'Evidence Ref', 'Review Status'
+        ]
         records = [
             [
                 vio.violation_id,
-                vio.worker.full_name if vio.worker else vio.worker_name_snapshot or 'UNIDENTIFIED',
+                vio.worker.worker_id if vio.worker else (vio.worker_id_snapshot or 'UNIDENTIFIED'),
+                vio.worker.full_name if vio.worker else (vio.worker_name_snapshot or 'UNIDENTIFIED'),
+                vio.employee_number_snapshot or '-',
                 vio.violation_type,
-                vio.severity,
+                vio.violation_description or '-',
                 vio.site_id or '-',
+                vio.building or '-',
+                vio.floor or '-',
                 vio.zone or '-',
                 vio.camera_id_snapshot or vio.source_file,
+                vio.tracking_id or '-',
                 f"{vio.confidence_score}%",
-                vio.timestamp.strftime('%Y-%m-%d %H:%M:%S') if vio.timestamp else 'N/A',
+                vio.timestamp.strftime('%Y-%m-%d') if vio.timestamp else 'N/A',
+                vio.timestamp.strftime('%H:%M:%S') if vio.timestamp else 'N/A',
+                vio.evidence_image_path or (vio.snapshot.url if vio.snapshot else '-'),
                 vio.review_status,
             ]
             for vio in Violation.objects.select_related('worker', 'camera').all()

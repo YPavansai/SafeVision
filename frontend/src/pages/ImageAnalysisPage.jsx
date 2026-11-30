@@ -1,5 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { Scan, Download, Image as ImageIcon, Activity, Info, ShieldAlert, AlertCircle, RefreshCw, MapPin } from 'lucide-react';
+import {
+  Scan,
+  Download,
+  Image as ImageIcon,
+  Activity,
+  Info,
+  ShieldAlert,
+  AlertCircle,
+  RefreshCw,
+  MapPin,
+  CheckCircle2,
+  AlertTriangle,
+  Users
+} from 'lucide-react';
 import api, { resolveMediaUrl } from '../services/api';
 
 export default function ImageAnalysisPage() {
@@ -15,10 +28,10 @@ export default function ImageAnalysisPage() {
 
   const sampleImages = [
     { name: 'real_construction_worker.jpg', label: 'Real Site Photo (Worker on Site)' },
-    { name: 'worker_with_helmet.jpg', label: 'Synthetic: Worker (Helmet & Vest)' },
-    { name: 'worker_without_helmet.jpg', label: 'Synthetic: No Helmet' },
-    { name: 'worker_without_vest.jpg', label: 'Synthetic: No Vest' },
-    { name: 'fire.jpg', label: 'Synthetic: Fire Scene' },
+    { name: 'worker_with_helmet.jpg', label: 'Sample: Worker (Helmet & Vest)' },
+    { name: 'worker_without_helmet.jpg', label: 'Sample: No Helmet' },
+    { name: 'worker_without_vest.jpg', label: 'Sample: No Vest' },
+    { name: 'fire.jpg', label: 'Sample: Fire Scene' },
   ];
 
   useEffect(() => {
@@ -98,11 +111,27 @@ export default function ImageAnalysisPage() {
         throw new Error('Received an invalid response format from the analysis API.');
       }
 
+      const workersArr = Array.isArray(res.data.workers_analysis) ? res.data.workers_analysis : [];
+      const vioArr = Array.isArray(res.data.violations) ? res.data.violations : [];
+      const detArr = Array.isArray(res.data.detections) ? res.data.detections : [];
+      const fallbackSummary = {
+        total_workers: workersArr.length,
+        compliant_workers: workersArr.filter((w) => w.compliance_status === 'Compliant').length,
+        non_compliant_workers: workersArr.filter((w) => w.compliance_status === 'Non-Compliant').length,
+        uncertain_workers: workersArr.filter((w) => !['Compliant', 'Non-Compliant'].includes(w.compliance_status)).length,
+        total_violations: vioArr.length,
+        violation_categories: vioArr.reduce((acc, v) => {
+          acc[v.type] = (acc[v.type] || 0) + 1;
+          return acc;
+        }, {}),
+      };
+
       setAnalysisResult({
         ...res.data,
-        detections: Array.isArray(res.data.detections) ? res.data.detections : [],
-        violations: Array.isArray(res.data.violations) ? res.data.violations : [],
-        workers_analysis: Array.isArray(res.data.workers_analysis) ? res.data.workers_analysis : [],
+        detections: detArr,
+        violations: vioArr,
+        workers_analysis: workersArr,
+        summary: res.data.summary || fallbackSummary,
       });
     } catch (err) {
       const msg =
@@ -126,13 +155,22 @@ export default function ImageAnalysisPage() {
   };
 
   const outputImageSrc = analysisResult?.output_image_base64 || resolveMediaUrl(analysisResult?.output_url);
+  const caps = analysisResult?.model_capabilities || {};
+  const unsupportedPpe = ['helmet', 'safety_vest', 'gloves', 'boots'].filter((k) => caps[k] === false);
+  const summary = analysisResult?.summary || {};
+
+  const statusBadgeClass = (status) => {
+    if (status === 'Compliant') return 'badge-emerald';
+    if (status === 'Non-Compliant' || status === 'Missing') return 'badge-rose';
+    return 'badge-amber';
+  };
 
   return (
     <div className="page-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
       <div>
         <h1 style={{ fontSize: 'clamp(1.35rem, 2.5vw, 1.8rem)', fontWeight: 800 }}>AI Static Image Analysis Inspection</h1>
         <p style={{ color: 'var(--text-dark-secondary)', fontSize: '0.9rem' }}>
-          Select or upload construction photos to execute YOLOv8 object detection, PPE verification, and bounding box extraction.
+          YOLOv8 object detection, person-to-PPE spatial association, and compliance audit (Green: Compliant, Red: Violation, Yellow: Uncertain / Needs Review).
         </p>
       </div>
 
@@ -169,7 +207,6 @@ export default function ImageAnalysisPage() {
           })}
         </div>
 
-        {/* Camera Location & Upload Controls */}
         <div className="sv-grid-2" style={{ alignItems: 'center' }}>
           <input
             type="file"
@@ -273,39 +310,129 @@ export default function ImageAnalysisPage() {
         )}
       </div>
 
-      {/* Detections & PPE Compliance Breakdown */}
+      {/* Compliance Results, Model Capabilities & Worker Audit */}
       {analysisResult && (
         <div className="glass-panel" style={{ padding: '1.5rem', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-            <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>Detections & Compliance Analytics</h3>
-            <span className="badge badge-emerald">Inference Success</span>
+            <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>Worker Compliance & PPE Violation Audit</h3>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              {analysisResult.model_info && (
+                <span className="badge badge-cyan">
+                  Model: {analysisResult.model_info.model_name} ({analysisResult.model_info.total_classes} classes)
+                </span>
+              )}
+              <span className="badge badge-emerald">Inference Complete</span>
+            </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '1rem' }}>
-            <div style={{ padding: '1rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
-              <p style={{ fontSize: '0.75rem', color: 'var(--text-dark-muted)' }}>Site Safety Score</p>
-              <p style={{ fontSize: '1.5rem', fontWeight: 800, color: analysisResult.safety_score >= 80 ? 'var(--emerald-primary)' : 'var(--amber-primary)' }}>
+          {/* Transparent Model Capability Notice */}
+          {unsupportedPpe.length > 0 && (
+            <div style={{ padding: '0.9rem 1.1rem', borderRadius: '12px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.35)', display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '0.84rem' }}>
+              <AlertTriangle size={18} color="var(--amber-primary)" style={{ flexShrink: 0, marginTop: '2px' }} />
+              <div>
+                <strong style={{ color: 'var(--amber-primary)' }}>Model Weights Capability Notice (YELLOW — Needs Review):</strong>{' '}
+                Loaded weights (<code>{analysisResult.model_info?.model_name || 'yolov8n.pt'}</code>) contain general COCO classes and do not include native class heads for{' '}
+                <strong>{unsupportedPpe.map((c) => c.replace('_', ' ')).join(', ')}</strong>. SafeVision marks unsupported PPE checks as <strong>Unverified / Needs Review</strong> instead of fabricating detections. Set <code>YOLO_MODEL_PATH</code> (or place custom PPE weights <code>best.pt</code> / <code>ppe_yolov8.pt</code> in <code>backend/</code>) for full PPE violation classification.
+              </div>
+            </div>
+          )}
+
+          {/* KPI Summary Strip */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.85rem' }}>
+            <div style={{ padding: '0.95rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
+              <p style={{ fontSize: '0.74rem', color: 'var(--text-dark-muted)' }}>Total Workers</p>
+              <p style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--cyan-primary)' }}>{summary.total_workers ?? 0}</p>
+            </div>
+            <div style={{ padding: '0.95rem', background: 'rgba(16, 185, 129, 0.08)', borderRadius: '12px', border: '1px solid rgba(16, 185, 129, 0.25)' }}>
+              <p style={{ fontSize: '0.74rem', color: 'var(--emerald-primary)' }}>Compliant (Green)</p>
+              <p style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--emerald-primary)' }}>{summary.compliant_workers ?? 0}</p>
+            </div>
+            <div style={{ padding: '0.95rem', background: 'rgba(244, 63, 94, 0.08)', borderRadius: '12px', border: '1px solid rgba(244, 63, 94, 0.25)' }}>
+              <p style={{ fontSize: '0.74rem', color: 'var(--rose-primary)' }}>Violations (Red)</p>
+              <p style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--rose-primary)' }}>{summary.non_compliant_workers ?? 0} Workers / {summary.total_violations ?? 0} Alerts</p>
+            </div>
+            <div style={{ padding: '0.95rem', background: 'rgba(245, 158, 11, 0.08)', borderRadius: '12px', border: '1px solid rgba(245, 158, 11, 0.25)' }}>
+              <p style={{ fontSize: '0.74rem', color: 'var(--amber-primary)' }}>Needs Review (Yellow)</p>
+              <p style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--amber-primary)' }}>{summary.uncertain_workers ?? 0}</p>
+            </div>
+            <div style={{ padding: '0.95rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
+              <p style={{ fontSize: '0.74rem', color: 'var(--text-dark-muted)' }}>Safety Score</p>
+              <p style={{ fontSize: '1.45rem', fontWeight: 800, color: analysisResult.safety_score >= 80 ? 'var(--emerald-primary)' : 'var(--rose-primary)' }}>
                 {analysisResult.safety_score ?? 100}/100
               </p>
             </div>
-            <div style={{ padding: '1rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
-              <p style={{ fontSize: '0.75rem', color: 'var(--text-dark-muted)' }}>Total Objects Detected</p>
-              <p style={{ fontSize: '1.5rem', fontWeight: 800, color: 'var(--cyan-primary)' }}>{analysisResult.total_objects ?? analysisResult.detections.length}</p>
-            </div>
-            <div style={{ padding: '1rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
-              <p style={{ fontSize: '0.75rem', color: 'var(--text-dark-muted)' }}>Confirmed Violations</p>
-              <p style={{ fontSize: '1.5rem', fontWeight: 800, color: analysisResult.violations.length > 0 ? 'var(--rose-primary)' : 'var(--emerald-primary)' }}>
-                {analysisResult.violations.length}
-              </p>
-            </div>
           </div>
 
+          {/* Per-Worker PPE Audit Breakdown */}
+          {analysisResult.workers_analysis.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              <h4 style={{ fontSize: '0.95rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <Users size={16} color="var(--cyan-primary)" /> Per-Worker PPE Compliance Assessment
+              </h4>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '0.85rem' }}>
+                {analysisResult.workers_analysis.map((w, idx) => (
+                  <div key={idx} style={{ padding: '1rem', borderRadius: '14px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border-dark)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem', gap: '8px' }}>
+                      <strong style={{ fontSize: '0.9rem' }}>
+                        {w.worker_name && w.worker_name !== 'UNIDENTIFIED'
+                          ? `${w.worker_name} (${w.worker_code})`
+                          : `Worker #${w.worker_id} (Unidentified)`}
+                      </strong>
+                      <span className={`badge ${statusBadgeClass(w.compliance_status)}`}>
+                        {w.compliance_status} ({w.confidence}%)
+                      </span>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', fontSize: '0.78rem' }}>
+                      {['helmet', 'vest', 'gloves', 'boots'].map((part) => {
+                        const info = w.ppe?.[part] || { status: 'Unverified' };
+                        return (
+                          <div key={part} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '5px 8px', borderRadius: '8px', background: 'rgba(0,0,0,0.2)' }}>
+                            <span style={{ textTransform: 'capitalize', color: 'var(--text-dark-secondary)' }}>{part}</span>
+                            <span className={`badge ${statusBadgeClass(info.status)}`} style={{ fontSize: '0.65rem', padding: '2px 7px' }}>
+                              {info.status}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Confirmed Violations */}
+          {analysisResult.violations.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <h4 style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--rose-primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <ShieldAlert size={16} /> Confirmed PPE & Safety Violations
+              </h4>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                {analysisResult.violations.map((v, i) => (
+                  <span key={i} className="badge badge-rose" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
+                    {v.type} — {v.worker_name && v.worker_name !== 'UNIDENTIFIED' ? v.worker_name : v.worker_id} ({v.severity})
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div style={{ padding: '0.85rem 1rem', borderRadius: '12px', background: 'rgba(16, 185, 129, 0.08)', border: '1px solid rgba(16, 185, 129, 0.25)', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.85rem' }}>
+              <CheckCircle2 size={18} color="var(--emerald-primary)" />
+              <span>
+                {unsupportedPpe.length > 0
+                  ? 'No confirmed violations from supported model classes; PPE classes require custom PPE weights (marked Needs Review above).'
+                  : 'Zero PPE safety violations confirmed in this image.'}
+              </span>
+            </div>
+          )}
+
+          {/* Detections Table */}
           {analysisResult.detections.length === 0 ? (
-            <div style={{ padding: '2rem', textAlign: 'center', background: 'rgba(255,255,255,0.02)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
-              <Info size={28} color="var(--text-dark-muted)" style={{ margin: '0 auto 8px' }} />
+            <div style={{ padding: '1.5rem', textAlign: 'center', background: 'rgba(255,255,255,0.02)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
+              <Info size={26} color="var(--text-dark-muted)" style={{ margin: '0 auto 8px' }} />
               <p style={{ fontSize: '0.9rem', fontWeight: 600 }}>Zero Target Objects Detected</p>
               <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '4px' }}>
-                The loaded YOLO model did not detect any objects meeting the confidence threshold.
+                The loaded YOLO model did not detect any objects meeting the confidence threshold (note: synthetic line-art sample drawings may not trigger real-photo weights).
               </p>
             </div>
           ) : (
@@ -315,7 +442,7 @@ export default function ImageAnalysisPage() {
                   <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
                     <th style={{ padding: '10px' }}>Class Label</th>
                     <th style={{ padding: '10px' }}>Confidence</th>
-                    <th style={{ padding: '10px' }}>Status</th>
+                    <th style={{ padding: '10px' }}>Compliance Status</th>
                     <th style={{ padding: '10px' }}>Bounding Box [X1, Y1, X2, Y2]</th>
                   </tr>
                 </thead>
@@ -332,8 +459,12 @@ export default function ImageAnalysisPage() {
                             {det.confidence}%
                           </span>
                         </td>
-                        <td style={{ padding: '10px', fontSize: '0.8rem', color: 'var(--text-dark-secondary)' }}>
-                          {det.compliance_status || 'Detected'}
+                        <td style={{ padding: '10px', fontSize: '0.8rem' }}>
+                          {det.compliance_status ? (
+                            <span className={`badge ${statusBadgeClass(det.compliance_status)}`}>{det.compliance_status}</span>
+                          ) : (
+                            <span style={{ color: 'var(--text-dark-secondary)' }}>Detected</span>
+                          )}
                         </td>
                         <td style={{ padding: '10px', fontFamily: 'var(--font-mono)', fontSize: '0.8rem', color: 'var(--text-dark-secondary)' }}>
                           [{coords.length ? coords.join(', ') : 'N/A'}]
@@ -343,21 +474,6 @@ export default function ImageAnalysisPage() {
                   })}
                 </tbody>
               </table>
-            </div>
-          )}
-
-          {analysisResult.violations.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <h4 style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--rose-primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <ShieldAlert size={16} /> Identified Safety Hazards
-              </h4>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                {analysisResult.violations.map((v, i) => (
-                  <span key={i} className="badge badge-rose" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
-                    {v.type} ({v.severity} Severity)
-                  </span>
-                ))}
-              </div>
             </div>
           )}
         </div>

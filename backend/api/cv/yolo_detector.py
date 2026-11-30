@@ -16,34 +16,50 @@ _INFERENCE_SEMAPHORE = threading.BoundedSemaphore(value=_MAX_CONCURRENT)
 
 class SafetyYOLOv8Detector:
     """
-    SafeVision Production YOLOv8 Safety Detector & PPE Association Engine
-    
-    1. Loads deep learning YOLO model anchored reliably to settings.BASE_DIR.
-    2. Inspects model architecture and verifies genuinely supported classes.
-    3. Eliminates all synthetic/fabricated detections and fake confidence scores.
-    4. Implements documented anatomical PPE-to-Worker spatial association.
-    5. Disambiguates model detection limitations from safety rule violations.
-    6. Explicitly handles uncertain/truncated cases without generating false violations.
+    SafeVision Production YOLOv8 Safety Detector & PPE Association Engine.
+
+    - Inspects loaded weights dynamically to determine natively supported classes.
+    - Supports both positive PPE detections (Helmet, Safety Vest, Gloves, Boots)
+      and explicit negative violation classes (NO-Hardhat, NO-Safety Vest, etc.).
+    - Associates PPE items to individual worker bounding boxes anatomically,
+      handling boundary truncation & inter-worker occlusion as Needs Review / Uncertain.
+    - Never fabricates violations for classes unsupported by loaded weights.
     """
 
-    # Precise domain class name mappings
-    WORKER_NAMES = {'person', 'human', 'worker'}
-    HELMET_NAMES = {'helmet', 'hard hat', 'hardhat', 'safety helmet'}
-    VEST_NAMES = {'vest', 'safety vest', 'reflective vest', 'high-vis vest', 'high-visibility vest'}
-    GLOVES_NAMES = {'safety glove', 'safety gloves', 'work glove', 'work gloves', 'protective gloves'}
-    BOOTS_NAMES = {'safety boot', 'safety boots', 'work boot', 'work boots', 'steel-toe boot', 'steel-toe boots'}
+    WORKER_NAMES = {'person', 'human', 'worker', 'pedestrian'}
+    HELMET_NAMES = {'helmet', 'hard hat', 'hardhat', 'safety helmet', 'safety-helmet', 'safety_helmet'}
+    VEST_NAMES = {'vest', 'safety vest', 'safety-vest', 'safety_vest', 'reflective vest', 'high-vis vest', 'high-visibility vest'}
+    GLOVES_NAMES = {'glove', 'gloves', 'safety glove', 'safety gloves', 'safety-gloves', 'work glove', 'work gloves', 'protective gloves'}
+    BOOTS_NAMES = {'boot', 'boots', 'shoe', 'shoes', 'safety boot', 'safety boots', 'safety-boots', 'work boot', 'work boots', 'steel-toe boot', 'steel-toe boots'}
+    NO_HELMET_NAMES = {'no-hardhat', 'no hardhat', 'no-helmet', 'no helmet', 'no_helmet', 'without_helmet', 'head'}
+    NO_VEST_NAMES = {'no-safety vest', 'no safety vest', 'no-vest', 'no vest', 'no_vest', 'without_vest'}
+    NO_GLOVES_NAMES = {'no-gloves', 'no gloves', 'no_gloves', 'no-safety gloves'}
+    NO_BOOTS_NAMES = {'no-boots', 'no boots', 'no_boots', 'no-safety boots'}
     MACHINERY_NAMES = {'truck', 'car', 'bus', 'train', 'machinery', 'excavator', 'crane', 'forklift', 'bulldozer', 'tractor', 'cement mixer'}
     FIRE_NAMES = {'fire', 'flame', 'blaze'}
     SMOKE_NAMES = {'smoke'}
 
-    # Explicit exclusions of COCO classes that share words but represent different objects
     COCO_EXCLUSIONS = {'baseball glove', 'fire hydrant'}
 
-    def __init__(self, model_name='yolov8n.pt'):
+    def __init__(self, model_name=None):
+        base_dir = getattr(settings, 'BASE_DIR', None) if settings.configured else None
+        if not base_dir:
+            base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+        if model_name is None:
+            env_model = os.environ.get('YOLO_MODEL_PATH', '').strip()
+            if env_model:
+                model_name = env_model
+            else:
+                for candidate in ('ppe_yolov8.pt', 'best.pt', 'yolov8n.pt'):
+                    cand_path = os.path.join(base_dir, candidate)
+                    if os.path.exists(cand_path):
+                        model_name = cand_path
+                        break
+                if model_name is None:
+                    model_name = 'yolov8n.pt'
+
         if not os.path.isabs(model_name):
-            base_dir = getattr(settings, 'BASE_DIR', None) if settings.configured else None
-            if not base_dir:
-                base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             resolved = os.path.join(base_dir, model_name)
             self.model_path = resolved if os.path.exists(resolved) else model_name
         else:
@@ -54,6 +70,7 @@ class SafetyYOLOv8Detector:
         self.device = 'cpu'
         self.model_classes = {}
         self.class_map = {}
+        self.negative_class_map = {}
         self.init_error = None
         self.imgsz = int(os.environ.get('AI_IMAGE_SIZE', 480))
         self.max_dim = int(os.environ.get('AI_MAX_IMAGE_DIM', 1280))
@@ -109,12 +126,14 @@ class SafetyYOLOv8Detector:
                 logger.error("YOLO model initialization failed for '%s': %s", self.model_path, exc)
 
     def _verify_class_capabilities(self):
-        """Inspects model class names and maps them to safety domains."""
+        """Inspects actual model class names and maps them to safety domain labels."""
         self.class_map = {}
+        self.negative_class_map = {}
+        for k in self.supported_capabilities:
+            self.supported_capabilities[k] = False
+
         for cls_id, raw_name in self.model_classes.items():
             name_lower = raw_name.lower().strip()
-
-            # Reject false positives from general COCO dataset
             if name_lower in self.COCO_EXCLUSIONS:
                 continue
 
@@ -133,6 +152,18 @@ class SafetyYOLOv8Detector:
             elif name_lower in self.BOOTS_NAMES:
                 self.class_map[cls_id] = 'Boots'
                 self.supported_capabilities['boots'] = True
+            elif name_lower in self.NO_HELMET_NAMES:
+                self.negative_class_map[cls_id] = 'NO-Helmet'
+                self.supported_capabilities['helmet'] = True
+            elif name_lower in self.NO_VEST_NAMES:
+                self.negative_class_map[cls_id] = 'NO-Safety Vest'
+                self.supported_capabilities['safety_vest'] = True
+            elif name_lower in self.NO_GLOVES_NAMES:
+                self.negative_class_map[cls_id] = 'NO-Gloves'
+                self.supported_capabilities['gloves'] = True
+            elif name_lower in self.NO_BOOTS_NAMES:
+                self.negative_class_map[cls_id] = 'NO-Boots'
+                self.supported_capabilities['boots'] = True
             elif name_lower in self.MACHINERY_NAMES:
                 self.class_map[cls_id] = f"Machinery ({raw_name.capitalize()})"
                 self.supported_capabilities['machinery'] = True
@@ -143,20 +174,12 @@ class SafetyYOLOv8Detector:
                 self.class_map[cls_id] = 'Smoke'
                 self.supported_capabilities['smoke'] = True
 
-    def detect_image(self, image_np, confidence_threshold=0.40):
-        """
-        Runs genuine object detection on numpy BGR image frame.
-        Returns:
-            annotated_img: Image with rendered styled bounding boxes and badges
-            display_detections: List of detection dicts for frontend rendering
-            violations: List of safety violations with per-worker attribution
-            workers_analysis: Granular worker PPE audit structures
-        """
+    def detect_image(self, image_np, confidence_threshold=0.35):
+        """Runs genuine YOLOv8 inference, PPE association, compliance evaluation, and rendering."""
         if image_np is None or image_np.size == 0:
             return image_np, [], [], []
 
         h, w = image_np.shape[:2]
-        # Downscale oversized uploads to protect 16GB RAM / 2GB MX550 VRAM & CPU containers
         if max(h, w) > self.max_dim:
             scale = self.max_dim / float(max(h, w))
             image_np = cv2.resize(image_np, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
@@ -187,7 +210,6 @@ class SafetyYOLOv8Detector:
                 conf = float(box.conf[0])
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
 
-                # Boundary clip
                 x1 = max(0, min(w - 1, x1))
                 y1 = max(0, min(h - 1, y1))
                 x2 = max(0, min(w - 1, x2))
@@ -197,6 +219,8 @@ class SafetyYOLOv8Detector:
 
                 if cls_id in self.class_map:
                     label = self.class_map[cls_id]
+                elif cls_id in self.negative_class_map:
+                    label = self.negative_class_map[cls_id]
                 else:
                     label = results.names[cls_id].capitalize()
 
@@ -204,7 +228,7 @@ class SafetyYOLOv8Detector:
                     'cls_id': cls_id,
                     'label': label,
                     'confidence': round(conf * 100, 1),
-                    'box': [x1, y1, x2, y2]
+                    'box': [x1, y1, x2, y2],
                 })
         except Exception as ex:
             logger.error("YOLO inference error: %s", ex)
@@ -218,199 +242,141 @@ class SafetyYOLOv8Detector:
                 pass
             _INFERENCE_SEMAPHORE.release()
 
-        # Separate detections into categories
         workers = [d for d in raw_detections if d['label'] == 'Worker']
-        ppe_items = [d for d in raw_detections if d['label'] in ['Helmet', 'Safety Vest', 'Gloves', 'Boots']]
+        ppe_items = [d for d in raw_detections if d['label'] in ('Helmet', 'Safety Vest', 'Gloves', 'Boots')]
+        neg_items = [d for d in raw_detections if d['label'].startswith('NO-')]
         machinery = [d for d in raw_detections if 'Machinery' in d['label']]
-        hazards = [d for d in raw_detections if d['label'] in ['Fire', 'Smoke']]
+        hazards = [d for d in raw_detections if d['label'] in ('Fire', 'Smoke')]
 
-        # Associate PPE to individual workers
-        workers_analysis = self.associate_ppe_to_workers(workers, ppe_items, img_shape=(h, w))
-
-        # Evaluate safety violations
+        workers_analysis = self.associate_ppe_to_workers(
+            workers, ppe_items, img_shape=(h, w), negative_ppe_items=neg_items
+        )
         violations = self.evaluate_safety_violations(workers_analysis, hazards)
+        self.render_annotations(annotated_img, workers_analysis, ppe_items, machinery, hazards, neg_items=neg_items)
 
-        # Render styled bounding boxes & badges
-        self.render_annotations(annotated_img, workers_analysis, ppe_items, machinery, hazards)
-
-        # Standard detections list formatted for frontend
         display_detections = []
         for w_info in workers_analysis:
             display_detections.append({
                 'label': 'Worker',
                 'confidence': w_info['confidence'],
                 'box': w_info['box'],
-                'compliance_status': w_info['compliance_status']
+                'compliance_status': w_info['compliance_status'],
             })
-        for ppe in ppe_items:
+        for item in ppe_items + neg_items + machinery + hazards:
             display_detections.append({
-                'label': ppe['label'],
-                'confidence': ppe['confidence'],
-                'box': ppe['box']
-            })
-        for m in machinery:
-            display_detections.append({
-                'label': m['label'],
-                'confidence': m['confidence'],
-                'box': m['box']
-            })
-        for hz in hazards:
-            display_detections.append({
-                'label': hz['label'],
-                'confidence': hz['confidence'],
-                'box': hz['box']
+                'label': item['label'],
+                'confidence': item['confidence'],
+                'box': item['box'],
             })
 
         return annotated_img, display_detections, violations, workers_analysis
 
-    def associate_ppe_to_workers(self, workers, ppe_items, img_shape):
-        """
-        Documented Method for Associating Detected PPE with Individual Workers
-        
-        Spatial Anatomical Region Definition:
-        For a worker bounding box [wx1, wy1, wx2, wy2] with dimensions W_w, W_h:
-          - Head Region: [wx1 - 0.10*W_w, wy1 - 0.05*W_h, wx2 + 0.10*W_w, wy1 + 0.32*W_h]
-          - Torso Region: [wx1, wy1 + 0.20*W_h, wx2, wy1 + 0.70*W_h]
-          - Hands Region: [wx1 - 0.15*W_w, wy1 + 0.40*W_h, wx2 + 0.15*W_w, wy1 + 0.85*W_h]
-          - Feet Region: [wx1, wy1 + 0.70*W_h, wx2, wy2 + 0.05*W_h]
+    @staticmethod
+    def _region_occluded_by_other_worker(region, worker_idx, all_workers):
+        """Checks if another overlapping worker box heavily occludes the anatomical region."""
+        rx1, ry1, rx2, ry2 = region
+        r_area = max(1.0, float((rx2 - rx1) * (ry2 - ry1)))
+        for o_idx, other in enumerate(all_workers):
+            if o_idx == worker_idx:
+                continue
+            ox1, oy1, ox2, oy2 = other['box']
+            ix1 = max(rx1, ox1)
+            iy1 = max(ry1, oy1)
+            ix2 = min(rx2, ox2)
+            iy2 = min(ry2, oy2)
+            if ix2 > ix1 and iy2 > iy1:
+                if ((ix2 - ix1) * (iy2 - iy1)) / r_area >= 0.55:
+                    return True
+        return False
 
-        Association Metric:
-        Candidate PPE P = [px1, py1, px2, py2] is associated with target region R if:
-          1. Center of P is inside R, OR
-          2. Intersection-over-Candidate Area IoA = Area(P ∩ R) / Area(P) >= 0.35
-        """
+    def associate_ppe_to_workers(self, workers, ppe_items, img_shape, negative_ppe_items=None):
+        """Associates positive & negative PPE detections with each worker and flags occluded regions as Uncertain."""
         h, w = img_shape
         analyzed_workers = []
+        negative_ppe_items = negative_ppe_items or []
 
         available_helmets = [p for p in ppe_items if p['label'] == 'Helmet']
         available_vests = [p for p in ppe_items if p['label'] == 'Safety Vest']
         available_gloves = [p for p in ppe_items if p['label'] == 'Gloves']
         available_boots = [p for p in ppe_items if p['label'] == 'Boots']
 
+        neg_helmets = [p for p in negative_ppe_items if p['label'] == 'NO-Helmet']
+        neg_vests = [p for p in negative_ppe_items if p['label'] == 'NO-Safety Vest']
+        neg_gloves = [p for p in negative_ppe_items if p['label'] == 'NO-Gloves']
+        neg_boots = [p for p in negative_ppe_items if p['label'] == 'NO-Boots']
+
         for idx, worker in enumerate(workers):
             wx1, wy1, wx2, wy2 = worker['box']
-            ww = wx2 - wx1
-            wh = wy2 - wy1
+            ww = max(1, wx2 - wx1)
+            wh = max(1, wy2 - wy1)
 
-            # Anatomical Regions
             head_region = [wx1 - 0.10 * ww, wy1 - 0.05 * wh, wx2 + 0.10 * ww, wy1 + 0.32 * wh]
             torso_region = [wx1, wy1 + 0.20 * wh, wx2, wy1 + 0.70 * wh]
             hands_region = [wx1 - 0.15 * ww, wy1 + 0.40 * wh, wx2 + 0.15 * ww, wy1 + 0.85 * wh]
             feet_region = [wx1, wy1 + 0.70 * wh, wx2, wy2 + 0.05 * wh]
 
-            # Boundary truncation checks
             head_truncated = (wy1 <= 2)
             feet_truncated = (wy2 >= h - 3)
+            too_small_crop = (ww < 28 or wh < 50)
 
-            # Match PPE candidates to regions
             matched_helmet = self._find_best_match(head_region, available_helmets)
             matched_vest = self._find_best_match(torso_region, available_vests)
             matched_gloves = self._find_best_match(hands_region, available_gloves)
             matched_boots = self._find_best_match(feet_region, available_boots)
 
+            explicit_no_helmet = self._find_best_match(head_region, neg_helmets)
+            explicit_no_vest = self._find_best_match(torso_region, neg_vests)
+            explicit_no_gloves = self._find_best_match(hands_region, neg_gloves)
+            explicit_no_boots = self._find_best_match(feet_region, neg_boots)
+
             worker_ppe = {}
 
-            # Helmet evaluation
-            if not self.supported_capabilities['helmet']:
-                worker_ppe['helmet'] = {
-                    'status': 'Unverified',
-                    'detail': 'Unsupported by model weights',
-                    'detection': None
-                }
-            elif matched_helmet:
-                worker_ppe['helmet'] = {
-                    'status': 'Compliant',
-                    'detail': f"Worn ({matched_helmet['confidence']}%)",
-                    'detection': matched_helmet
-                }
-            elif head_truncated:
-                worker_ppe['helmet'] = {
-                    'status': 'Uncertain',
-                    'detail': 'Head truncated by frame boundary',
-                    'detection': None
-                }
-            else:
-                worker_ppe['helmet'] = {
+            def _eval_part(cap_key, matched_pos, matched_neg, region, truncated, item_label):
+                if not self.supported_capabilities[cap_key]:
+                    return {
+                        'status': 'Unverified',
+                        'detail': f"{item_label} detection unsupported by loaded '{self.model_name}' weights",
+                        'detection': None,
+                    }
+                if matched_pos and not matched_neg:
+                    return {
+                        'status': 'Compliant',
+                        'detail': f"Worn ({matched_pos['confidence']}%)",
+                        'detection': matched_pos,
+                    }
+                if matched_neg:
+                    return {
+                        'status': 'Missing',
+                        'detail': f"Confirmed missing ({matched_neg['confidence']}%)",
+                        'detection': matched_neg,
+                    }
+                if truncated or too_small_crop or self._region_occluded_by_other_worker(region, idx, workers):
+                    return {
+                        'status': 'Uncertain',
+                        'detail': 'Region truncated, too small, or occluded — needs review',
+                        'detection': None,
+                    }
+                return {
                     'status': 'Missing',
-                    'detail': 'No helmet detected on head',
-                    'detection': None
+                    'detail': f"No {item_label.lower()} detected in region",
+                    'detection': None,
                 }
 
-            # Safety Vest evaluation
-            if not self.supported_capabilities['safety_vest']:
-                worker_ppe['vest'] = {
-                    'status': 'Unverified',
-                    'detail': 'Unsupported by model weights',
-                    'detection': None
-                }
-            elif matched_vest:
-                worker_ppe['vest'] = {
-                    'status': 'Compliant',
-                    'detail': f"Worn ({matched_vest['confidence']}%)",
-                    'detection': matched_vest
-                }
-            else:
-                worker_ppe['vest'] = {
-                    'status': 'Missing',
-                    'detail': 'No vest detected on torso',
-                    'detection': None
-                }
+            worker_ppe['helmet'] = _eval_part('helmet', matched_helmet, explicit_no_helmet, head_region, head_truncated, 'Helmet')
+            worker_ppe['vest'] = _eval_part('safety_vest', matched_vest, explicit_no_vest, torso_region, False, 'Safety Vest')
+            worker_ppe['gloves'] = _eval_part('gloves', matched_gloves, explicit_no_gloves, hands_region, False, 'Gloves')
+            worker_ppe['boots'] = _eval_part('boots', matched_boots, explicit_no_boots, feet_region, feet_truncated, 'Boots')
 
-            # Gloves evaluation
-            if not self.supported_capabilities['gloves']:
-                worker_ppe['gloves'] = {
-                    'status': 'Unverified',
-                    'detail': 'Unsupported by model weights',
-                    'detection': None
-                }
-            elif matched_gloves:
-                worker_ppe['gloves'] = {
-                    'status': 'Compliant',
-                    'detail': f"Worn ({matched_gloves['confidence']}%)",
-                    'detection': matched_gloves
-                }
-            else:
-                worker_ppe['gloves'] = {
-                    'status': 'Missing',
-                    'detail': 'No gloves detected on hands',
-                    'detection': None
-                }
-
-            # Boots evaluation
-            if not self.supported_capabilities['boots']:
-                worker_ppe['boots'] = {
-                    'status': 'Unverified',
-                    'detail': 'Unsupported by model weights',
-                    'detection': None
-                }
-            elif matched_boots:
-                worker_ppe['boots'] = {
-                    'status': 'Compliant',
-                    'detail': f"Worn ({matched_boots['confidence']}%)",
-                    'detection': matched_boots
-                }
-            elif feet_truncated:
-                worker_ppe['boots'] = {
-                    'status': 'Uncertain',
-                    'detail': 'Feet truncated by frame boundary',
-                    'detection': None
-                }
-            else:
-                worker_ppe['boots'] = {
-                    'status': 'Missing',
-                    'detail': 'No boots detected on feet',
-                    'detection': None
-                }
-
-            # Overall compliance status calculation
             has_missing = any(item['status'] == 'Missing' for item in worker_ppe.values())
-            has_compliant = any(item['status'] == 'Compliant' for item in worker_ppe.values())
-            all_supported_compliant = all(item['status'] == 'Compliant' for item in worker_ppe.values() if item['status'] != 'Unverified')
+            has_uncertain = any(item['status'] == 'Uncertain' for item in worker_ppe.values())
+            supported_items = [item for item in worker_ppe.values() if item['status'] != 'Unverified']
 
             if has_missing:
                 compliance_status = 'Non-Compliant'
-            elif has_compliant and all_supported_compliant:
+            elif supported_items and all(item['status'] == 'Compliant' for item in supported_items) and not has_uncertain:
                 compliance_status = 'Compliant'
+            elif supported_items and has_uncertain:
+                compliance_status = 'Needs Review'
             else:
                 compliance_status = 'Unverified'
 
@@ -419,7 +385,7 @@ class SafetyYOLOv8Detector:
                 'box': [wx1, wy1, wx2, wy2],
                 'confidence': worker['confidence'],
                 'compliance_status': compliance_status,
-                'ppe': worker_ppe
+                'ppe': worker_ppe,
             })
 
         return analyzed_workers
@@ -433,11 +399,8 @@ class SafetyYOLOv8Detector:
         for cand in candidate_list:
             cx1, cy1, cx2, cy2 = cand['box']
             c_area = max(1, (cx2 - cx1) * (cy2 - cy1))
-
-            ix1 = max(rx1, cx1)
-            iy1 = max(ry1, cy1)
-            ix2 = min(rx2, cx2)
-            iy2 = min(ry2, cy2)
+            ix1, iy1 = max(rx1, cx1), max(ry1, cy1)
+            ix2, iy2 = min(rx2, cx2), min(ry2, cy2)
 
             if ix2 > ix1 and iy2 > iy1:
                 inter_area = (ix2 - ix1) * (iy2 - iy1)
@@ -447,47 +410,53 @@ class SafetyYOLOv8Detector:
                 inside_region = (rx1 <= center_x <= rx2 and ry1 <= center_y <= ry2)
 
                 score = ioa + (0.5 if inside_region else 0.0)
-                if ioa >= 0.35 and score > best_score:
+                if (ioa >= 0.35 or inside_region) and score > best_score:
                     best_score = score
                     best_cand = cand
 
         return best_cand
 
     def evaluate_safety_violations(self, analyzed_workers, hazards):
-        """
-        Generates violations only for confirmed model-supported items.
-        Separates model detection limitations from worker violations.
-        """
+        """Generates violations strictly for confirmed Missing PPE or Fire/Smoke hazards."""
         violations = []
         for w in analyzed_workers:
             wid = w['worker_id']
+            w_conf = w.get('confidence', 85.0)
             if w['ppe']['helmet']['status'] == 'Missing':
+                det = w['ppe']['helmet'].get('detection')
                 violations.append({
                     'type': 'Helmet Missing',
                     'worker_id': f"Worker #{wid}",
                     'severity': 'High',
-                    'detail': f"Worker #{wid} detected without required safety helmet"
+                    'confidence': det['confidence'] if det else w_conf,
+                    'detail': f"Worker #{wid} detected without required safety helmet",
                 })
             if w['ppe']['vest']['status'] == 'Missing':
+                det = w['ppe']['vest'].get('detection')
                 violations.append({
                     'type': 'Safety Vest Missing',
                     'worker_id': f"Worker #{wid}",
                     'severity': 'High',
-                    'detail': f"Worker #{wid} detected without required safety vest"
+                    'confidence': det['confidence'] if det else w_conf,
+                    'detail': f"Worker #{wid} detected without required safety vest",
                 })
             if w['ppe']['gloves']['status'] == 'Missing':
+                det = w['ppe']['gloves'].get('detection')
                 violations.append({
                     'type': 'Gloves Missing',
                     'worker_id': f"Worker #{wid}",
                     'severity': 'Medium',
-                    'detail': f"Worker #{wid} detected without safety gloves"
+                    'confidence': det['confidence'] if det else w_conf,
+                    'detail': f"Worker #{wid} detected without safety gloves",
                 })
             if w['ppe']['boots']['status'] == 'Missing':
+                det = w['ppe']['boots'].get('detection')
                 violations.append({
                     'type': 'Boots Missing',
                     'worker_id': f"Worker #{wid}",
                     'severity': 'Medium',
-                    'detail': f"Worker #{wid} detected without safety boots"
+                    'confidence': det['confidence'] if det else w_conf,
+                    'detail': f"Worker #{wid} detected without safety boots",
                 })
 
         for hz in hazards:
@@ -495,16 +464,17 @@ class SafetyYOLOv8Detector:
                 'type': f"{hz['label']} Hazard",
                 'worker_id': 'Site Wide',
                 'severity': 'Critical',
-                'detail': f"Critical {hz['label'].lower()} hazard detected ({hz['confidence']}%)"
+                'confidence': hz.get('confidence', 90.0),
+                'detail': f"Critical {hz['label'].lower()} hazard detected ({hz['confidence']}%)",
             })
 
         return violations
 
-    def render_annotations(self, img, workers_analysis, ppe_items, machinery, hazards):
-        """Renders styled bounding boxes and badges with safe boundary clipping."""
+    def render_annotations(self, img, workers_analysis, ppe_items, machinery, hazards, neg_items=None):
+        """Renders GREEN (Compliant), RED (Violation), and YELLOW (Uncertain/Needs Review) boxes."""
         h, w = img.shape[:2]
+        neg_items = neg_items or []
 
-        # 1. Workers
         for w_info in workers_analysis:
             x1, y1, x2, y2 = w_info['box']
             status = w_info['compliance_status']
@@ -512,67 +482,63 @@ class SafetyYOLOv8Detector:
             wid = w_info['worker_id']
 
             if status == 'Compliant':
-                color = (0, 255, 127) # Green
+                color = (0, 220, 110)   # GREEN
             elif status == 'Non-Compliant':
-                color = (0, 0, 255)   # Red
+                color = (0, 0, 255)     # RED
             else:
-                color = (0, 215, 255) # Cyan (Worker detected, PPE unverified in COCO)
+                color = (0, 215, 255)   # YELLOW
 
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-            
-            # Badge text (displays verified worker identity if attached, else anonymous index)
+
             w_label = w_info.get('worker_name')
             if w_label and w_label != 'UNIDENTIFIED' and w_info.get('worker_code'):
                 badge_text = f"{w_label} ({w_info['worker_code']}) | {conf}%"
             elif w_info.get('track_id'):
-                badge_text = f"UNIDENTIFIED [{w_info['track_id']}] | {conf}%"
+                badge_text = f"UNKNOWN [{w_info['track_id']}] | {conf}%"
             else:
                 badge_text = f"Worker #{wid} | {conf}%"
-            if status != 'Unverified':
-                badge_text += f" [{status}]"
-            
-            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            badge_text += f" [{status}]"
+
+            (tw, _), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
             by1 = max(0, y1 - 22)
             by2 = max(22, y1)
             bx2 = min(w - 1, x1 + tw + 10)
             cv2.rectangle(img, (x1, by1), (bx2, by2), color, -1)
-            cv2.putText(img, badge_text, (x1 + 4, max(16, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+            txt_color = (255, 255, 255) if status == 'Non-Compliant' else (0, 0, 0)
+            cv2.putText(img, badge_text, (x1 + 4, max(16, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, txt_color, 1, cv2.LINE_AA)
 
-        # 2. PPE items (if detected by model)
         for ppe in ppe_items:
             x1, y1, x2, y2 = ppe['box']
-            color = (0, 255, 127) # Green
+            color = (0, 220, 110)
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
             badge_text = f"{ppe['label']} | {ppe['confidence']}%"
-            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
-            by1 = max(0, y1 - 18)
-            by2 = max(18, y1)
-            bx2 = min(w - 1, x1 + tw + 8)
-            cv2.rectangle(img, (x1, by1), (bx2, by2), color, -1)
+            (tw, _), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+            cv2.rectangle(img, (x1, max(0, y1 - 18)), (min(w - 1, x1 + tw + 8), max(18, y1)), color, -1)
             cv2.putText(img, badge_text, (x1 + 4, max(14, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 0), 1, cv2.LINE_AA)
 
-        # 3. Machinery
+        for neg in neg_items:
+            x1, y1, x2, y2 = neg['box']
+            color = (0, 0, 255)
+            cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+            badge_text = f"{neg['label']} | {neg['confidence']}%"
+            (tw, _), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+            cv2.rectangle(img, (x1, max(0, y1 - 18)), (min(w - 1, x1 + tw + 8), max(18, y1)), color, -1)
+            cv2.putText(img, badge_text, (x1 + 4, max(14, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
+
         for m in machinery:
             x1, y1, x2, y2 = m['box']
-            color = (255, 140, 0) # Amber
+            color = (255, 140, 0)
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
             badge_text = f"{m['label']} | {m['confidence']}%"
-            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-            by1 = max(0, y1 - 20)
-            by2 = max(20, y1)
-            bx2 = min(w - 1, x1 + tw + 8)
-            cv2.rectangle(img, (x1, by1), (bx2, by2), color, -1)
+            (tw, _), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            cv2.rectangle(img, (x1, max(0, y1 - 20)), (min(w - 1, x1 + tw + 8), max(20, y1)), color, -1)
             cv2.putText(img, badge_text, (x1 + 4, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
 
-        # 4. Hazards
         for hz in hazards:
             x1, y1, x2, y2 = hz['box']
-            color = (0, 0, 255) # Crimson
+            color = (0, 0, 255)
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 3)
             badge_text = f"CRITICAL HAZARD: {hz['label']} | {hz['confidence']}%"
-            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-            by1 = max(0, y1 - 24)
-            by2 = max(24, y1)
-            bx2 = min(w - 1, x1 + tw + 10)
-            cv2.rectangle(img, (x1, by1), (bx2, by2), color, -1)
+            (tw, _), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            cv2.rectangle(img, (x1, max(0, y1 - 24)), (min(w - 1, x1 + tw + 10), max(24, y1)), color, -1)
             cv2.putText(img, badge_text, (x1 + 4, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)

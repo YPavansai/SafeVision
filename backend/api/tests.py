@@ -4,9 +4,11 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from unittest.mock import patch
 
 import cv2
 import numpy as np
+from django.core.cache import cache
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, TransactionTestCase
@@ -15,6 +17,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from api.cv.face_recognizer import ArcFaceRecognizer
 from api.cv.tracker import ByteTrackWorkerTracker
+from api.cv.yolo_detector import SafetyYOLOv8Detector
 from api.models import (
     AISystemConfig,
     AnalysisJob,
@@ -452,3 +455,364 @@ class ConcurrencyAndTrackingTestCase(TransactionTestCase):
         tracker.assign_worker_identity(tracked[1]['numeric_track_id'], {'worker_pk': 1, 'worker_id': 'W-001', 'worker_name': 'Pavan', 'confidence': 93.0}, 0)
         self.assertIsNone(tracker.active_tracks[tracked[0]['numeric_track_id']]['worker_id'])
         self.assertEqual(tracker.active_tracks[tracked[1]['numeric_track_id']]['worker_id'], 'W-001')
+
+
+class PPEComplianceAndImageAnalysisTestCase(TestCase):
+    """Covers Issue 1: PPE detection capability reporting, spatial association, occlusion uncertainty, and summary."""
+
+    def setUp(self):
+        self.admin = User.objects.create_superuser('admin_ppe', 'ppe@test.com', 'SafePass123!')
+        self.client = Client()
+        token = str(RefreshToken.for_user(self.admin).access_token)
+        self.auth = {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+
+    def _full_ppe_detector(self):
+        det = SafetyYOLOv8Detector(model_name='yolov8n.pt')
+        det.supported_capabilities = {
+            'person': True,
+            'helmet': True,
+            'safety_vest': True,
+            'gloves': True,
+            'boots': True,
+            'fire': False,
+            'smoke': False,
+        }
+        return det
+
+    def test_complete_ppe_vs_missing_items_and_negative_classes(self):
+        det = self._full_ppe_detector()
+        workers = [
+            {'label': 'Worker', 'confidence': 92.0, 'box': [100, 50, 220, 410]},   # Worker #1: fully compliant
+            {'label': 'Worker', 'confidence': 90.0, 'box': [320, 50, 440, 410]},   # Worker #2: missing all 4
+            {'label': 'Worker', 'confidence': 89.0, 'box': [520, 50, 640, 410]},   # Worker #3: explicit NO-Hardhat + NO-Safety Vest
+        ]
+        pos_ppe = [
+            {'label': 'Helmet', 'confidence': 94.0, 'box': [130, 52, 190, 110]},
+            {'label': 'Safety Vest', 'confidence': 91.0, 'box': [125, 145, 195, 260]},
+            {'label': 'Gloves', 'confidence': 88.0, 'box': [102, 235, 130, 275]},
+            {'label': 'Boots', 'confidence': 87.0, 'box': [125, 355, 195, 405]},
+            # Worker #3 has gloves & boots, explicit missing helmet & vest
+            {'label': 'Gloves', 'confidence': 86.0, 'box': [522, 235, 550, 275]},
+            {'label': 'Boots', 'confidence': 85.0, 'box': [545, 355, 615, 405]},
+        ]
+        neg_ppe = [
+            {'label': 'NO-Helmet', 'confidence': 89.0, 'box': [550, 52, 610, 110]},
+            {'label': 'NO-Safety Vest', 'confidence': 87.0, 'box': [545, 145, 615, 260]},
+        ]
+
+        analyzed = det.associate_ppe_to_workers(workers, pos_ppe, (480, 720), negative_ppe_items=neg_ppe)
+        self.assertEqual(analyzed[0]['compliance_status'], 'Compliant')
+        self.assertEqual(analyzed[1]['compliance_status'], 'Non-Compliant')
+        self.assertEqual(analyzed[2]['compliance_status'], 'Non-Compliant')
+
+        violations = det.evaluate_safety_violations(analyzed, hazards=[])
+        v_pairs = {(v['worker_id'], v['type']) for v in violations}
+        self.assertIn(('Worker #2', 'Helmet Missing'), v_pairs)
+        self.assertIn(('Worker #2', 'Safety Vest Missing'), v_pairs)
+        self.assertIn(('Worker #2', 'Gloves Missing'), v_pairs)
+        self.assertIn(('Worker #2', 'Boots Missing'), v_pairs)
+        self.assertIn(('Worker #3', 'Helmet Missing'), v_pairs)
+        self.assertIn(('Worker #3', 'Safety Vest Missing'), v_pairs)
+        self.assertNotIn(('Worker #1', 'Helmet Missing'), v_pairs)
+
+    def test_occluded_and_truncated_worker_marked_uncertain_needs_review(self):
+        det = self._full_ppe_detector()
+        # Worker at top/bottom edge with positive vest and gloves, but head & feet truncated
+        workers = [{'label': 'Worker', 'confidence': 88.0, 'box': [100, 0, 220, 479]}]
+        pos_ppe = [
+            {'label': 'Safety Vest', 'confidence': 91.0, 'box': [125, 130, 195, 240]},
+            {'label': 'Gloves', 'confidence': 88.0, 'box': [105, 235, 130, 275]},
+        ]
+        analyzed = det.associate_ppe_to_workers(workers, pos_ppe, (480, 640))
+        self.assertEqual(analyzed[0]['ppe']['helmet']['status'], 'Uncertain')
+        self.assertEqual(analyzed[0]['ppe']['boots']['status'], 'Uncertain')
+        self.assertEqual(analyzed[0]['compliance_status'], 'Needs Review')
+        # Uncertain regions must not generate false Missing violations
+        self.assertEqual(det.evaluate_safety_violations(analyzed, hazards=[]), [])
+
+    def test_image_analysis_returns_summary_and_model_info(self):
+        img = np.full((320, 320, 3), 180, dtype=np.uint8)
+        ok, buf = cv2.imencode('.jpg', img)
+        self.assertTrue(ok)
+        upload = SimpleUploadedFile('site_test.jpg', buf.tobytes(), content_type='image/jpeg')
+        res = self.client.post('/api/analysis/image/', {'image': upload}, **self.auth)
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertIn('summary', data)
+        self.assertIn('total_workers', data['summary'])
+        self.assertIn('compliant_workers', data['summary'])
+        self.assertIn('non_compliant_workers', data['summary'])
+        self.assertIn('uncertain_workers', data['summary'])
+        self.assertIn('total_violations', data['summary'])
+        self.assertIn('model_info', data)
+        self.assertIn('model_capabilities', data)
+        self.assertTrue(str(data.get('output_image_base64', '')).startswith('data:image/jpeg;base64,'))
+
+
+class RobustFaceDetectionEdgeCasesTestCase(TestCase):
+    """Covers Issue 2: Multi-scale, tilted, low-light, and multi-face robustness."""
+
+    def test_tilted_low_light_and_multi_face_detection(self):
+        rec = ArcFaceRecognizer()
+        face = _make_synthetic_face(seed_shift=1, brightness_offset=-65)
+        # Rotate +12 degrees onto larger canvas to exercise gamma + tilt fallback
+        canvas = np.full((320, 320, 3), 55, dtype=np.uint8)
+        canvas[50:270, 50:270] = face
+        rot = cv2.getRotationMatrix2D((160, 160), 12.0, 1.0)
+        tilted = cv2.warpAffine(canvas, rot, (320, 320))
+        boxes_tilted = rec._detect_faces_robust(tilted)
+        self.assertGreaterEqual(len(boxes_tilted), 1)
+
+        # Multi-face image
+        dual = np.full((280, 520, 3), 160, dtype=np.uint8)
+        dual[30:250, 20:240] = _make_synthetic_face(seed_shift=0)
+        dual[30:250, 280:500] = _make_synthetic_face(seed_shift=2)
+        boxes_dual = rec._detect_faces_robust(dual)
+        self.assertGreaterEqual(len(boxes_dual), 2)
+
+
+class LiveMonitoringViolationGroupingTestCase(TestCase):
+    """Covers Issue 3: Live CCTV frame persistence, continuous event grouping, evidence snapshot, and location metadata."""
+
+    def setUp(self):
+        cache.clear()
+        self.admin = User.objects.create_superuser('admin_live', 'live@test.com', 'SafePass123!')
+        self.client = Client()
+        token = str(RefreshToken.for_user(self.admin).access_token)
+        self.auth = {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+        self.camera = Camera.objects.create(
+            camera_id='CAM-LIVE-1',
+            camera_name='Tower North Gate',
+            site_id='SITE-ALPHA',
+            building='Block B',
+            floor='3F',
+            zone='Perimeter Scaffold',
+            stream_url='0',
+        )
+        self.worker = Worker.objects.create(
+            worker_id='W-LIVE-01',
+            full_name='Ramesh Verma',
+            phone_number='9876543210',
+            joining_date=date.today(),
+            department='Civil',
+            role='Laborer',
+            is_active=True,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_video_frame_groups_continuous_violation_and_resets_when_compliant(self):
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        _, buf = cv2.imencode('.jpg', frame)
+        photo_b64 = 'data:image/jpeg;base64,' + base64.b64encode(buf.tobytes()).decode('utf-8')
+
+        violation_result = {
+            'annotated_frame': frame.copy(),
+            'detections': [{'label': 'Worker', 'confidence': 93.0, 'box': [40, 20, 140, 210]}],
+            'violations': [{
+                'type': 'Helmet Missing',
+                'worker_id': 'W-LIVE-01',
+                'worker_pk': self.worker.pk,
+                'tracking_id': 'TRK-001',
+                'severity': 'High',
+                'confidence': 91.5,
+                'detail': 'Ramesh Verma detected without required safety helmet',
+            }],
+            'workers_analysis': [{'worker_id': 1, 'box': [40, 20, 140, 210], 'confidence': 93.0, 'compliance_status': 'Non-Compliant'}],
+            'summary': {'total_workers': 1, 'compliant_workers': 0, 'non_compliant_workers': 1, 'uncertain_workers': 0, 'total_violations': 1, 'violation_categories': {'Helmet Missing': 1}},
+            'model_capabilities': {'helmet': True},
+            'model_info': {'model_name': 'ppe_yolov8.pt', 'supports_ppe_classes': True},
+            'tracked_workers': [{'track_id': 'TRK-001', 'worker_id': 'W-LIVE-01', 'worker_name': 'Ramesh Verma', 'compliance_status': 'Non-Compliant'}],
+            'active_worker_count': 1,
+            'safety_score': 70.0,
+            'processing_fps': 12.0,
+            'processing_status': 'active',
+        }
+        compliant_result = {
+            'annotated_frame': frame.copy(),
+            'detections': [{'label': 'Worker', 'confidence': 95.0, 'box': [40, 20, 140, 210]}],
+            'violations': [],
+            'workers_analysis': [{'worker_id': 1, 'box': [40, 20, 140, 210], 'confidence': 95.0, 'compliance_status': 'Compliant'}],
+            'summary': {'total_workers': 1, 'compliant_workers': 1, 'non_compliant_workers': 0, 'uncertain_workers': 0, 'total_violations': 0, 'violation_categories': {}},
+            'model_capabilities': {'helmet': True},
+            'model_info': {'model_name': 'ppe_yolov8.pt', 'supports_ppe_classes': True},
+            'tracked_workers': [{'track_id': 'TRK-001', 'worker_id': 'W-LIVE-01', 'worker_name': 'Ramesh Verma', 'compliance_status': 'Compliant'}],
+            'active_worker_count': 1,
+            'safety_score': 100.0,
+            'processing_fps': 14.0,
+            'processing_status': 'active',
+        }
+
+        with patch('api.views.processor.process_video_frame', side_effect=[violation_result, violation_result, compliant_result, violation_result]):
+            r1 = self.client.post('/api/analysis/video-frame/', {'photo_base64': photo_b64, 'camera_id': 'CAM-LIVE-1', 'frame_num': 1}, **self.auth)
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(len(r1.json()['recorded_violations']), 1)
+            self.assertTrue(r1.json()['recorded_violations'][0]['created'])
+
+            # Second violating frame in continuous sequence updates existing Violation rather than creating duplicate
+            r2 = self.client.post('/api/analysis/video-frame/', {'photo_base64': photo_b64, 'camera_id': 'CAM-LIVE-1', 'frame_num': 2}, **self.auth)
+            self.assertEqual(r2.status_code, 200)
+            self.assertFalse(r2.json()['recorded_violations'][0]['created'])
+            self.assertEqual(Violation.objects.filter(camera=self.camera).count(), 1)
+
+            v_obj = Violation.objects.get(camera=self.camera)
+            self.assertEqual(v_obj.worker_id, self.worker.pk)
+            self.assertEqual(v_obj.site_id, 'SITE-ALPHA')
+            self.assertEqual(v_obj.building, 'Block B')
+            self.assertEqual(v_obj.floor, '3F')
+            self.assertEqual(v_obj.zone, 'Perimeter Scaffold')
+            self.assertEqual(v_obj.tracking_id, 'TRK-001')
+            self.assertTrue(bool(v_obj.evidence_image_path))
+
+            # Frame 3: worker compliant -> clears active violation event key
+            r3 = self.client.post('/api/analysis/video-frame/', {'photo_base64': photo_b64, 'camera_id': 'CAM-LIVE-1', 'frame_num': 3}, **self.auth)
+            self.assertEqual(r3.status_code, 200)
+
+            # Advance past cooldown window before frame 4
+            Violation.objects.filter(pk=v_obj.pk).update(timestamp=timezone.now() - timezone.timedelta(seconds=120))
+
+            # Frame 4: worker violates again -> starts new distinct Violation row
+            r4 = self.client.post('/api/analysis/video-frame/', {'photo_base64': photo_b64, 'camera_id': 'CAM-LIVE-1', 'frame_num': 4}, **self.auth)
+            self.assertEqual(r4.status_code, 200)
+            self.assertTrue(r4.json()['recorded_violations'][0]['created'])
+            self.assertEqual(Violation.objects.filter(camera=self.camera).count(), 2)
+
+
+class ManualAttendanceSelectionTestCase(TestCase):
+    """Covers Issue 4: Manual Worker Selection attendance recording, independence, validation, and report consistency."""
+
+    def setUp(self):
+        cache.clear()
+        self.admin = User.objects.create_superuser('pavan_manual', 'pavan@test.com', 'SafePass123!')
+        self.client = Client()
+        token = str(RefreshToken.for_user(self.admin).access_token)
+        self.auth = {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+        self.worker_a = Worker.objects.create(
+            worker_id='W-MAN-01',
+            full_name='Kiran Kumar',
+            employee_number='EMP-MAN-01',
+            phone_number='9876543211',
+            joining_date=date.today(),
+            department='Civil',
+            role='Laborer',
+            is_active=True,
+        )
+        self.worker_b = Worker.objects.create(
+            worker_id='W-MAN-02',
+            full_name='Suresh Babu',
+            employee_number='EMP-MAN-02',
+            phone_number='9876543212',
+            joining_date=date.today(),
+            department='Electrical',
+            role='Electrician',
+            is_active=True,
+        )
+        self.inactive_worker = Worker.objects.create(
+            worker_id='W-MAN-99',
+            full_name='Inactive Worker',
+            phone_number='9876543213',
+            joining_date=date.today(),
+            department='Civil',
+            role='Laborer',
+            is_active=False,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_manual_check_in_check_out_and_validation(self):
+        # 1. Check out before check-in must fail
+        res_early_out = self.client.post(
+            '/api/attendance/manual/',
+            json.dumps({'worker_pk': self.worker_a.pk, 'type': 'exit'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_early_out.status_code, 400)
+
+        # 2. Check in Worker A manually
+        res_in_a = self.client.post(
+            '/api/attendance/manual/',
+            json.dumps({'worker_pk': self.worker_a.pk, 'type': 'entry'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_in_a.status_code, 200)
+        data_in_a = res_in_a.json()
+        self.assertEqual(data_in_a['attendance_mode'], 'Manual')
+        self.assertEqual(data_in_a['marked_by'], 'pavan_manual')
+        self.assertEqual(data_in_a['attendance']['status'], 'Present')
+
+        # 3. Duplicate check-in for Worker A must be blocked
+        res_dup_a = self.client.post(
+            '/api/attendance/manual/',
+            json.dumps({'worker_pk': self.worker_a.pk, 'type': 'entry'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_dup_a.status_code, 400)
+        self.assertTrue(res_dup_a.json().get('already_checked_in'))
+
+        # 4. Check in Worker B independently — Worker A remains unaffected
+        res_in_b = self.client.post(
+            '/api/attendance/manual/',
+            json.dumps({'worker_pk': self.worker_b.pk, 'type': 'entry'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_in_b.status_code, 200)
+        self.assertEqual(Attendance.objects.filter(date=timezone.localdate(), status='Present').count(), 2)
+
+        # 5. Dashboard stats reflect both active workers
+        res_stats = self.client.get('/api/dashboard/stats/', **self.auth)
+        self.assertEqual(res_stats.status_code, 200)
+        self.assertEqual(res_stats.json()['workers_on_site'], 2)
+
+        # 6. Check out Worker A manually
+        res_out_a = self.client.post(
+            '/api/attendance/manual/',
+            json.dumps({'worker_pk': self.worker_a.pk, 'type': 'exit'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_out_a.status_code, 200)
+        self.assertEqual(res_out_a.json()['attendance']['status'], 'Completed')
+        self.assertGreater(res_out_a.json()['attendance']['total_hours'], 0)
+
+        # 7. Attendance list includes mode & marked_by
+        res_att_list = self.client.get('/api/attendance/', **self.auth)
+        self.assertEqual(res_att_list.status_code, 200)
+        att_payload = res_att_list.json()
+        records = att_payload.get('results', []) if isinstance(att_payload, dict) else att_payload
+        man_a = next((r for r in records if (r.get('worker_detail') or {}).get('worker_id') == 'W-MAN-01'), None)
+        self.assertIsNotNone(man_a)
+        self.assertEqual(man_a['attendance_mode'], 'Manual')
+        self.assertEqual(man_a['marked_by'], 'pavan_manual')
+
+        # 8. Invalid & inactive worker rejected cleanly
+        res_missing = self.client.post(
+            '/api/attendance/manual/',
+            json.dumps({'worker_pk': 999999, 'type': 'entry'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_missing.status_code, 404)
+
+        res_inactive = self.client.post(
+            '/api/attendance/manual/',
+            json.dumps({'worker_pk': self.inactive_worker.pk, 'type': 'entry'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_inactive.status_code, 400)
+
+        # 9. Report generation works with attendance & manual mode columns
+        res_rep = self.client.post(
+            '/api/reports/',
+            json.dumps({'report_type': 'daily_attendance', 'file_format': 'csv'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_rep.status_code, 200)
+        self.assertTrue(res_rep.json()['download_url'].endswith('.csv'))

@@ -114,6 +114,10 @@ class Attendance(models.Model):
         ('Left Early', 'Left Early'),
         ('Completed', 'Shift Completed'),
     ]
+    MODE_CHOICES = [
+        ('Automatic', 'Automatic (Face Recognition)'),
+        ('Manual', 'Manual (Admin Selection)'),
+    ]
 
     worker = models.ForeignKey(Worker, on_delete=models.CASCADE, related_name='attendances')
     worker_name_snapshot = models.CharField(max_length=150, blank=True, default='')
@@ -122,6 +126,8 @@ class Attendance(models.Model):
     entry_time = models.DateTimeField(null=True, blank=True)
     exit_time = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='Present', db_index=True)
+    attendance_mode = models.CharField(max_length=20, choices=MODE_CHOICES, default='Automatic', db_index=True)
+    marked_by = models.CharField(max_length=100, blank=True, default='')
     total_hours = models.FloatField(default=0.0)
     entry_camera = models.ForeignKey(Camera, on_delete=models.SET_NULL, null=True, blank=True, related_name='entry_attendances')
     exit_camera = models.ForeignKey(Camera, on_delete=models.SET_NULL, null=True, blank=True, related_name='exit_attendances')

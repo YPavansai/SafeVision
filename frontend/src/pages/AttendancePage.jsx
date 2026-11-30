@@ -1,18 +1,39 @@
 import React, { useState, useEffect } from 'react';
-import { Camera, Clock, CheckCircle2, Activity, Users, TrendingUp, Calendar } from 'lucide-react';
+import {
+  Camera,
+  Clock,
+  CheckCircle2,
+  Activity,
+  Users,
+  TrendingUp,
+  Calendar,
+  Search,
+  UserCheck,
+  AlertCircle,
+  LogIn,
+  LogOut
+} from 'lucide-react';
 import api from '../services/api';
 import WebcamAttendanceModal from '../components/Attendance/WebcamAttendanceModal';
 
 export default function AttendancePage() {
   const [attendances, setAttendances] = useState([]);
+  const [workers, setWorkers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanType, setScanType] = useState('entry');
   const [filterStatus, setFilterStatus] = useState('ALL');
   const [dateFilter, setDateFilter] = useState('');
 
+  // Manual Worker Selection & Attendance Recording State
+  const [workerSearch, setWorkerSearch] = useState('');
+  const [selectedWorkerDbId, setSelectedWorkerDbId] = useState('');
+  const [manualSubmitting, setManualSubmitting] = useState(false);
+  const [manualFeedback, setManualFeedback] = useState(null);
+
   useEffect(() => {
     fetchAttendance();
+    fetchWorkers();
   }, [dateFilter]);
 
   const fetchAttendance = async () => {
@@ -28,10 +49,58 @@ export default function AttendancePage() {
     }
   };
 
+  const fetchWorkers = async () => {
+    try {
+      const res = await api.get('/workers/');
+      const list = Array.isArray(res.data) ? res.data : (res.data?.results || []);
+      setWorkers(list.filter((w) => w.is_active));
+    } catch (e) {
+      console.error('Failed to fetch workers for manual attendance:', e);
+    }
+  };
+
   const handleOpenScanner = (type) => {
     setScanType(type);
     setScannerOpen(true);
   };
+
+  const handleManualAttendance = async (actionType) => {
+    if (!selectedWorkerDbId) {
+      setManualFeedback({ type: 'error', text: 'Please search and select a registered worker first.' });
+      return;
+    }
+
+    setManualSubmitting(true);
+    setManualFeedback(null);
+    try {
+      const res = await api.post('/attendance/manual/', {
+        worker_pk: Number(selectedWorkerDbId),
+        type: actionType,
+      });
+      setManualFeedback({ type: 'success', text: res.data.message });
+      await fetchAttendance();
+      // Trigger dashboard stats refresh cleanly if cached
+      api.get('/dashboard/stats/').catch(() => {});
+    } catch (err) {
+      const errMsg = err.response?.data?.error || 'Failed to record manual attendance.';
+      setManualFeedback({ type: 'error', text: errMsg });
+    } finally {
+      setManualSubmitting(false);
+    }
+  };
+
+  const searchedWorkers = workers.filter((w) => {
+    const q = workerSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      w.full_name.toLowerCase().includes(q) ||
+      w.worker_id.toLowerCase().includes(q) ||
+      (w.employee_number || '').toLowerCase().includes(q) ||
+      w.department.toLowerCase().includes(q)
+    );
+  });
+
+  const selectedWorkerObj = workers.find((w) => String(w.id) === String(selectedWorkerDbId)) || null;
 
   const activeOnSite = attendances.filter((a) => a.status === 'Present').length;
   const completedShifts = attendances.filter((a) => a.status === 'Completed').length;
@@ -48,18 +117,18 @@ export default function AttendancePage() {
     <div className="page-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
       <div className="sv-page-header">
         <div>
-          <h1 style={{ fontSize: 'clamp(1.35rem, 2.5vw, 1.8rem)', fontWeight: 800 }}>Biometric Face Attendance Engine</h1>
+          <h1 style={{ fontSize: 'clamp(1.35rem, 2.5vw, 1.8rem)', fontWeight: 800 }}>Biometric & Admin Attendance Engine</h1>
           <p style={{ color: 'var(--text-dark-secondary)', fontSize: '0.9rem' }}>
-            Gate-enforced ArcFace check-in/check-out with worker identity verification, shift duration, and camera audit trails.
+            Automatic ArcFace webcam check-in/check-out and independent manual administrator attendance recording.
           </p>
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem' }}>
           <button onClick={() => handleOpenScanner('entry')} className="btn-primary">
-            <Camera size={18} /> Face Check-In (Entry)
+            <Camera size={18} /> Face Check-In (Auto)
           </button>
           <button onClick={() => handleOpenScanner('exit')} className="btn-secondary" style={{ borderColor: 'var(--amber-primary)', color: 'var(--amber-primary)' }}>
-            <Clock size={18} /> Face Check-Out (Exit)
+            <Clock size={18} /> Face Check-Out (Auto)
           </button>
         </div>
       </div>
@@ -92,6 +161,101 @@ export default function AttendancePage() {
           <p style={{ fontSize: '1.8rem', fontWeight: 800, marginTop: '8px', color: 'var(--amber-primary)' }}>{totalCount}</p>
           <span style={{ fontSize: '0.75rem', color: 'var(--emerald-primary)', fontWeight: 600 }}>{completionRatio}% verified rate</span>
         </div>
+      </div>
+
+      {/* Dedicated Manual Worker Selection & Attendance Recording Panel (Camera-Independent) */}
+      <div className="glass-panel" style={{ padding: 'clamp(1rem, 2.5vw, 1.5rem)', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+          <div>
+            <h3 style={{ fontSize: '1.08rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <UserCheck size={18} color="var(--cyan-primary)" /> Manual Worker Selection & Attendance Marking
+            </h3>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)' }}>
+              Works independently of camera hardware. Select a registered worker by exact database ID to record Check-In or Check-Out.
+            </p>
+          </div>
+          <span className="badge badge-cyan">{workers.length} Active Registered Workers</span>
+        </div>
+
+        <div className="sv-grid-2">
+          <div style={{ position: 'relative' }}>
+            <Search size={16} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dark-muted)' }} />
+            <input
+              type="text"
+              placeholder="Search worker by Name, Worker ID, Employee No, or Dept..."
+              value={workerSearch}
+              onChange={(e) => {
+                setWorkerSearch(e.target.value);
+                setManualFeedback(null);
+              }}
+              className="input-field"
+              style={{ paddingLeft: '36px' }}
+            />
+          </div>
+
+          <select
+            aria-label="Select Registered Worker"
+            value={selectedWorkerDbId}
+            onChange={(e) => {
+              setSelectedWorkerDbId(e.target.value);
+              setManualFeedback(null);
+            }}
+            className="input-field"
+          >
+            <option value="">-- Select Registered Worker ({searchedWorkers.length} matches) --</option>
+            {searchedWorkers.map((w) => (
+              <option key={w.id} value={String(w.id)}>
+                {w.worker_id} — {w.full_name} ({w.employee_number || w.worker_id} • {w.role} / {w.department})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {selectedWorkerObj && (
+          <div style={{ padding: '0.85rem 1rem', borderRadius: '12px', background: 'rgba(6, 182, 212, 0.08)', border: '1px solid rgba(6, 182, 212, 0.25)', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '1rem' }}>
+            <div style={{ fontSize: '0.84rem' }}>
+              Selected Worker: <strong>{selectedWorkerObj.full_name}</strong> | Worker ID: <strong style={{ color: 'var(--cyan-primary)' }}>{selectedWorkerObj.worker_id}</strong> | Employee No: <strong>{selectedWorkerObj.employee_number || selectedWorkerObj.worker_id}</strong> | {selectedWorkerObj.role} ({selectedWorkerObj.department})
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.65rem' }}>
+              <button
+                type="button"
+                disabled={manualSubmitting}
+                onClick={() => handleManualAttendance('entry')}
+                className="btn-primary"
+                style={{ padding: '8px 16px' }}
+              >
+                <LogIn size={16} /> Mark Attendance: Check In
+              </button>
+              <button
+                type="button"
+                disabled={manualSubmitting}
+                onClick={() => handleManualAttendance('exit')}
+                className="btn-secondary"
+                style={{ padding: '8px 16px', borderColor: 'var(--amber-primary)', color: 'var(--amber-primary)' }}
+              >
+                <LogOut size={16} /> Mark Attendance: Check Out
+              </button>
+            </div>
+          </div>
+        )}
+
+        {manualFeedback && (
+          <div style={{
+            padding: '10px 14px',
+            borderRadius: '10px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            fontSize: '0.85rem',
+            fontWeight: 600,
+            background: manualFeedback.type === 'success' ? 'rgba(16, 185, 129, 0.14)' : 'rgba(244, 63, 94, 0.14)',
+            border: manualFeedback.type === 'success' ? '1px solid rgba(16, 185, 129, 0.35)' : '1px solid rgba(244, 63, 94, 0.35)',
+            color: manualFeedback.type === 'success' ? 'var(--emerald-primary)' : 'var(--rose-primary)',
+          }}>
+            {manualFeedback.type === 'success' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
+            <span>{manualFeedback.text}</span>
+          </div>
+        )}
       </div>
 
       {/* Attendance History Table */}
@@ -132,22 +296,23 @@ export default function AttendancePage() {
         {loading ? (
           <div style={{ padding: '3rem', textAlign: 'center' }}><Activity className="animate-spin" size={32} color="var(--cyan-primary)" /></div>
         ) : (
-          <table style={{ width: '100%', minWidth: '780px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
+          <table style={{ width: '100%', minWidth: '840px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
             <thead>
               <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
                 <th style={{ padding: '12px' }}>Worker ID</th>
                 <th style={{ padding: '12px' }}>Worker Name</th>
                 <th style={{ padding: '12px' }}>Date</th>
-                <th style={{ padding: '12px' }}>Entry Time / Gate</th>
-                <th style={{ padding: '12px' }}>Exit Time / Gate</th>
-                <th style={{ padding: '12px' }}>Working Hours</th>
-                <th style={{ padding: '12px' }}>Shift Status</th>
+                <th style={{ padding: '12px' }}>Entry Time</th>
+                <th style={{ padding: '12px' }}>Exit Time</th>
+                <th style={{ padding: '12px' }}>Hours</th>
+                <th style={{ padding: '12px' }}>Mode / Marked By</th>
+                <th style={{ padding: '12px' }}>Status</th>
               </tr>
             </thead>
             <tbody>
               {filteredLogs.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
+                  <td colSpan={8} style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
                     No attendance records match the current filter.
                   </td>
                 </tr>
@@ -172,6 +337,12 @@ export default function AttendancePage() {
                     </td>
                     <td style={{ padding: '12px', fontWeight: 700 }}>
                       {att.total_hours ? `${att.total_hours} hrs` : 'In Shift'}
+                    </td>
+                    <td style={{ padding: '12px', fontSize: '0.78rem' }}>
+                      <span className={`badge ${att.attendance_mode === 'Manual' ? 'badge-amber' : 'badge-cyan'}`}>
+                        {att.attendance_mode || 'Automatic'}
+                      </span>
+                      {att.marked_by && <div style={{ fontSize: '0.7rem', color: 'var(--text-dark-muted)', marginTop: '2px' }}>by {att.marked_by}</div>}
                     </td>
                     <td style={{ padding: '12px' }}>
                       <span className={`badge ${att.status === 'Completed' ? 'badge-emerald' : 'badge-cyan'}`}>

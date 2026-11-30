@@ -2,7 +2,7 @@ from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from .views import (
     admin_profile, forgot_password, CameraViewSet, WorkerViewSet,
-    mark_face_attendance, list_attendance, analyze_image,
+    mark_face_attendance, mark_manual_attendance, list_attendance, analyze_image,
     submit_image_analysis_job, get_analysis_job_status, retry_analysis_job,
     get_media_list, analyze_video_frame, ViolationViewSet,
     get_notifications, dashboard_stats, generate_report,
@@ -22,6 +22,7 @@ urlpatterns = [
     path('system/settings/', ai_system_config, name='ai_system_config'),
 
     path('attendance/mark/', mark_face_attendance, name='mark_face_attendance'),
+    path('attendance/manual/', mark_manual_attendance, name='mark_manual_attendance'),
     path('attendance/', list_attendance, name='list_attendance'),
 
     path('analysis/image/', analyze_image, name='analyze_image'),

@@ -25,7 +25,6 @@ class MediaProcessor:
         self._tracker_lock = threading.Lock()
 
     def _get_session_tracker(self, session_key=None):
-        """Returns an isolated tracker per (admin_user, stream/camera) to prevent cross-user interference."""
         if not session_key:
             return self.tracker
         now = time.monotonic()
@@ -46,7 +45,6 @@ class MediaProcessor:
             return entry['tracker']
 
     def get_system_status(self):
-        """Returns operational availability of AI engines and underlying models."""
         yolo_online = self.detector.yolo is not None
         arcface_online = bool(getattr(self.face_recognizer, 'face_cascades', None))
         bytetrack_online = self.tracker is not None
@@ -67,11 +65,26 @@ class MediaProcessor:
             },
         }
 
+    @staticmethod
+    def _build_compliance_summary(workers_analysis, violations):
+        total_workers = len(workers_analysis)
+        compliant = sum(1 for w in workers_analysis if w['compliance_status'] == 'Compliant')
+        non_compliant = sum(1 for w in workers_analysis if w['compliance_status'] == 'Non-Compliant')
+        uncertain = total_workers - compliant - non_compliant
+        cat_counts = {}
+        for v in violations:
+            v_type = v.get('type', 'Unknown')
+            cat_counts[v_type] = cat_counts.get(v_type, 0) + 1
+        return {
+            'total_workers': total_workers,
+            'compliant_workers': compliant,
+            'non_compliant_workers': non_compliant,
+            'uncertain_workers': uncertain,
+            'total_violations': len(violations),
+            'violation_categories': cat_counts,
+        }
+
     def _associate_worker_faces(self, frame_np, workers_analysis, enrolled_workers, threshold=None):
-        """
-        Attempts facial recognition strictly inside each worker's upper body/head crop.
-        Enforces unique assignment per frame and retains UNIDENTIFIED when uncertain.
-        """
         if not workers_analysis or not enrolled_workers or frame_np is None or frame_np.size == 0:
             return
 
@@ -82,7 +95,6 @@ class MediaProcessor:
             wx1, wy1, wx2, wy2 = w_info['box']
             wh = max(1, wy2 - wy1)
             ww = max(1, wx2 - wx1)
-            # Crop head/upper torso region with slight padding
             cx1 = max(0, int(wx1 - 0.05 * ww))
             cx2 = min(w, int(wx2 + 0.05 * ww))
             cy1 = max(0, int(wy1 - 0.05 * wh))
@@ -119,11 +131,7 @@ class MediaProcessor:
                 w_info['employee_number'] = matched.employee_number or matched.worker_id
                 w_info['identity_confidence'] = score
 
-    def process_image(self, input_path, save_output=True, confidence_threshold=0.40, enrolled_workers=None, face_threshold=None):
-        """
-        Processes a static image file, executes YOLOv8 detection, optional face identity
-        association, anatomical PPE-to-worker association, and saves annotated image.
-        """
+    def process_image(self, input_path, save_output=True, confidence_threshold=0.35, enrolled_workers=None, face_threshold=None):
         if not os.path.exists(input_path):
             raise FileNotFoundError(f"Image not found at {input_path}")
 
@@ -135,13 +143,11 @@ class MediaProcessor:
             img, confidence_threshold=confidence_threshold
         )
 
-        # Associate verified registered workers if provided and re-render annotations cleanly
         if enrolled_workers and workers_analysis:
             self._associate_worker_faces(img, workers_analysis, enrolled_workers, threshold=face_threshold)
             for w_info in workers_analysis:
                 w_info.setdefault('worker_name', 'UNIDENTIFIED')
                 w_info.setdefault('worker_code', None)
-            # Re-render annotated copy with verified names if any were matched
             if any(w.get('worker_code') for w in workers_analysis):
                 annotated_img = img.copy()
                 if max(img.shape[:2]) > self.detector.max_dim:
@@ -152,12 +158,14 @@ class MediaProcessor:
                         interpolation=cv2.INTER_AREA,
                     )
                 ppe_items = [d for d in detections if d['label'] in ('Helmet', 'Safety Vest', 'Gloves', 'Boots')]
+                neg_items = [d for d in detections if d['label'].startswith('NO-')]
                 machinery = [d for d in detections if 'Machinery' in d['label']]
                 hazards_d = [d for d in detections if d['label'] in ('Fire', 'Smoke')]
-                self.detector.render_annotations(annotated_img, workers_analysis, ppe_items, machinery, hazards_d)
+                self.detector.render_annotations(annotated_img, workers_analysis, ppe_items, machinery, hazards_d, neg_items=neg_items)
 
-        hazards = [d for d in detections if d['label'] in ['Fire', 'Smoke']]
+        hazards = [d for d in detections if d['label'] in ('Fire', 'Smoke')]
         safety_score = self.calculate_safety_score(workers_analysis, hazards, violations)
+        summary = self._build_compliance_summary(workers_analysis, violations)
 
         ext = os.path.splitext(input_path)[1].lower() or '.jpg'
         if ext not in ('.jpg', '.jpeg', '.png', '.webp', '.bmp'):
@@ -185,18 +193,20 @@ class MediaProcessor:
             'detections': detections,
             'violations': violations,
             'workers_analysis': workers_analysis,
+            'summary': summary,
             'safety_score': safety_score,
             'output_url': output_url,
             'output_path': output_filepath,
             'total_objects': len(detections),
             'model_capabilities': self.detector.supported_capabilities,
+            'model_info': {
+                'model_name': self.detector.model_name,
+                'total_classes': len(self.detector.model_classes),
+                'device': self.detector.device,
+            },
         }
 
-    def process_video_frame(self, frame_np, frame_num=0, confidence_thresh=0.40, session_key=None, enrolled_workers=None, face_threshold=None):
-        """
-        Integrated pipeline:
-        Person Detection -> ByteTrack Tracking -> Face Recognition -> Identity Association -> PPE Analysis.
-        """
+    def process_video_frame(self, frame_np, frame_num=0, confidence_thresh=0.35, session_key=None, enrolled_workers=None, face_threshold=None):
         annotated_frame, detections, violations, workers_analysis = self.detector.detect_image(
             frame_np, confidence_threshold=confidence_thresh
         )
@@ -207,7 +217,6 @@ class MediaProcessor:
                 detections, frame_num, workers_analysis=workers_analysis
             )
 
-            # Face recognition only on tracks without a recent verified identity
             if enrolled_workers and tracked_workers:
                 h, w = frame_np.shape[:2]
                 for tw in tracked_workers:
@@ -256,7 +265,6 @@ class MediaProcessor:
                         tw['employee_number'] = matched.employee_number or matched.worker_id
                         tw['identity_confidence'] = score
 
-        # Attach track & verified worker metadata back to workers_analysis and violations
         box_to_track = {tuple(tw['box']): tw for tw in tracked_workers}
         idx_to_track = {}
         for w_info in workers_analysis:
@@ -270,6 +278,27 @@ class MediaProcessor:
                 w_info['identity_confidence'] = tw.get('identity_confidence') or 0.0
                 idx_to_track[f"Worker #{w_info['worker_id']}"] = tw
 
+                missing_items = [k for k, v in w_info['ppe'].items() if v['status'] == 'Missing']
+                tw['missing_ppe'] = missing_items
+                tw['ppe'] = {k: v['status'] for k, v in w_info['ppe'].items()}
+
+        # Re-render frame annotations if any verified worker identity was attached via tracking
+        if any(tw.get('worker_id') for tw in tracked_workers):
+            base_frame = frame_np.copy()
+            if max(base_frame.shape[:2]) > self.detector.max_dim:
+                scale = self.detector.max_dim / float(max(base_frame.shape[:2]))
+                base_frame = cv2.resize(
+                    base_frame,
+                    (int(base_frame.shape[1] * scale), int(base_frame.shape[0] * scale)),
+                    interpolation=cv2.INTER_AREA,
+                )
+            ppe_items = [d for d in detections if d['label'] in ('Helmet', 'Safety Vest', 'Gloves', 'Boots')]
+            neg_items = [d for d in detections if d['label'].startswith('NO-')]
+            machinery = [d for d in detections if 'Machinery' in d['label']]
+            hazards_d = [d for d in detections if d['label'] in ('Fire', 'Smoke')]
+            self.detector.render_annotations(base_frame, workers_analysis, ppe_items, machinery, hazards_d, neg_items=neg_items)
+            annotated_frame = base_frame
+
         for v in violations:
             tw = idx_to_track.get(v.get('worker_id'))
             if tw:
@@ -279,19 +308,26 @@ class MediaProcessor:
                 v['worker_name'] = tw.get('worker_name') or 'UNIDENTIFIED'
                 v['employee_number'] = tw.get('employee_number') or ''
 
-        hazards = [d for d in detections if d['label'] in ['Fire', 'Smoke']]
+        hazards = [d for d in detections if d['label'] in ('Fire', 'Smoke')]
         safety_score = self.calculate_safety_score(workers_analysis, hazards, violations)
+        summary = self._build_compliance_summary(workers_analysis, violations)
 
         return {
             'annotated_frame': annotated_frame,
             'detections': detections,
             'violations': violations,
             'workers_analysis': workers_analysis,
+            'summary': summary,
             'tracked_workers': tracked_workers,
             'active_worker_count': active_count,
             'safety_score': safety_score,
             'processing_status': 'AI Stream Active',
             'processing_fps': 10,
+            'model_capabilities': self.detector.supported_capabilities,
+            'model_info': {
+                'model_name': self.detector.model_name,
+                'total_classes': len(self.detector.model_classes),
+            },
         }
 
     def calculate_safety_score(self, workers_analysis, hazards, violations):
@@ -302,6 +338,5 @@ class MediaProcessor:
 
         non_compliant_workers = sum(1 for w in workers_analysis if w['compliance_status'] == 'Non-Compliant')
         total_workers = len(workers_analysis)
-
         penalty = (non_compliant_workers / total_workers) * 40 + len(violations) * 10
         return max(20, int(100 - penalty))

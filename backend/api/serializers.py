@@ -95,7 +95,8 @@ class AttendanceSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'worker', 'worker_detail', 'worker_name_snapshot',
             'employee_number_snapshot', 'date', 'entry_time', 'exit_time',
-            'status', 'total_hours', 'entry_camera', 'exit_camera',
+            'status', 'attendance_mode', 'marked_by', 'total_hours',
+            'entry_camera', 'exit_camera',
             'entry_camera_id_snapshot', 'exit_camera_id_snapshot',
             'entry_confidence', 'exit_confidence'
         ]
