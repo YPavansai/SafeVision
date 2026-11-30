@@ -10,6 +10,7 @@ import {
   BellRing,
   Film,
   FileSpreadsheet,
+  Activity,
   LogOut,
   X
 } from 'lucide-react';
@@ -27,6 +28,7 @@ export default function Sidebar({ isOpen = false, onClose }) {
     { path: '/alerts', label: 'Violations & Risk', icon: BellRing },
     { path: '/media-library', label: 'Media Library', icon: Film },
     { path: '/reports', label: 'Compliance Reports', icon: FileSpreadsheet },
+    { path: '/diagnostics', label: 'Pipeline Health', icon: Activity },
   ];
 
   return (

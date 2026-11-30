@@ -113,13 +113,14 @@ class ShiftSerializer(serializers.ModelSerializer):
 class ViolationSerializer(serializers.ModelSerializer):
     worker_detail = WorkerSummarySerializer(source='worker', read_only=True)
     camera_detail = CameraSerializer(source='camera', read_only=True)
+    missing_ppe_category = serializers.SerializerMethodField()
 
     class Meta:
         model = Violation
         fields = [
             'id', 'violation_id', 'worker', 'worker_detail',
             'worker_id_snapshot', 'worker_name_snapshot', 'employee_number_snapshot',
-            'violation_type', 'violation_description', 'severity',
+            'violation_type', 'missing_ppe_category', 'violation_description', 'severity',
             'camera', 'camera_detail', 'camera_id_snapshot', 'camera_name_snapshot',
             'site_id', 'building', 'floor', 'zone',
             'source_file', 'source_type', 'timestamp', 'start_time',
@@ -127,6 +128,19 @@ class ViolationSerializer(serializers.ModelSerializer):
             'snapshot', 'evidence_image_path', 'status', 'review_status',
             'review_notes', 'resolved_at', 'resolved_by'
         ]
+
+    @staticmethod
+    def get_missing_ppe_category(obj):
+        mapping = {
+            'Helmet Missing': 'Safety Helmet',
+            'Safety Vest Missing': 'Safety Vest',
+            'Gloves Missing': 'Gloves',
+            'Boots Missing': 'Safety Boots',
+            'Fire Hazard': 'Fire / Smoke Hazard',
+            'Restricted Area': 'Restricted Zone Breach',
+            'Unrecognized Intruder': 'Unregistered Person',
+        }
+        return mapping.get(obj.violation_type, obj.violation_type)
 
 
 class AISystemConfigSerializer(serializers.ModelSerializer):

@@ -315,8 +315,10 @@ class SafetyYOLOv8Detector:
             hands_region = [wx1 - 0.15 * ww, wy1 + 0.40 * wh, wx2 + 0.15 * ww, wy1 + 0.85 * wh]
             feet_region = [wx1, wy1 + 0.70 * wh, wx2, wy2 + 0.05 * wh]
 
-            head_truncated = (wy1 <= 2)
-            feet_truncated = (wy2 >= h - 3)
+            head_truncated = (wy1 <= 2 or head_region[1] < 0 or wh < 55)
+            torso_truncated = (wy1 <= 2 and wy2 <= 60) or (torso_region[3] >= h - 1 and wy2 >= h - 2 and wh < 80)
+            hands_truncated = (wx1 <= 3 or wx2 >= w - 3 or hands_region[3] >= h - 3 or wy2 >= h - 3)
+            feet_truncated = (wy2 >= h - 3 or feet_region[3] >= h - 2)
             too_small_crop = (ww < 28 or wh < 50)
 
             matched_helmet = self._find_best_match(head_region, available_helmets)
@@ -335,36 +337,41 @@ class SafetyYOLOv8Detector:
                 if not self.supported_capabilities[cap_key]:
                     return {
                         'status': 'Unverified',
+                        'display_status': 'UNKNOWN',
                         'detail': f"{item_label} detection unsupported by loaded '{self.model_name}' weights",
                         'detection': None,
                     }
                 if matched_pos and not matched_neg:
                     return {
                         'status': 'Compliant',
+                        'display_status': 'PRESENT',
                         'detail': f"Worn ({matched_pos['confidence']}%)",
                         'detection': matched_pos,
                     }
                 if matched_neg:
                     return {
                         'status': 'Missing',
+                        'display_status': 'MISSING',
                         'detail': f"Confirmed missing ({matched_neg['confidence']}%)",
                         'detection': matched_neg,
                     }
                 if truncated or too_small_crop or self._region_occluded_by_other_worker(region, idx, workers):
                     return {
                         'status': 'Uncertain',
-                        'detail': 'Region truncated, too small, or occluded — needs review',
+                        'display_status': 'UNKNOWN',
+                        'detail': 'Region hidden, truncated, or occluded — cannot evaluate reliably',
                         'detection': None,
                     }
                 return {
                     'status': 'Missing',
-                    'detail': f"No {item_label.lower()} detected in region",
+                    'display_status': 'MISSING',
+                    'detail': f"No {item_label.lower()} detected in visible region",
                     'detection': None,
                 }
 
             worker_ppe['helmet'] = _eval_part('helmet', matched_helmet, explicit_no_helmet, head_region, head_truncated, 'Helmet')
-            worker_ppe['vest'] = _eval_part('safety_vest', matched_vest, explicit_no_vest, torso_region, False, 'Safety Vest')
-            worker_ppe['gloves'] = _eval_part('gloves', matched_gloves, explicit_no_gloves, hands_region, False, 'Gloves')
+            worker_ppe['vest'] = _eval_part('safety_vest', matched_vest, explicit_no_vest, torso_region, torso_truncated, 'Safety Vest')
+            worker_ppe['gloves'] = _eval_part('gloves', matched_gloves, explicit_no_gloves, hands_region, hands_truncated, 'Gloves')
             worker_ppe['boots'] = _eval_part('boots', matched_boots, explicit_no_boots, feet_region, feet_truncated, 'Boots')
 
             has_missing = any(item['status'] == 'Missing' for item in worker_ppe.values())
@@ -380,12 +387,24 @@ class SafetyYOLOv8Detector:
             else:
                 compliance_status = 'Unverified'
 
+            ppe_label_map = {
+                'helmet': ('Safety Helmet', 'Missing Safety Helmet'),
+                'vest': ('Safety Vest', 'Missing Safety Vest'),
+                'gloves': ('Gloves', 'Missing Safety Gloves'),
+                'boots': ('Safety Boots', 'Missing Safety Boots'),
+            }
+            missing_ppe = [ppe_label_map[k][0] for k, item in worker_ppe.items() if item['status'] == 'Missing']
+            confirmed_violations = [ppe_label_map[k][1] for k, item in worker_ppe.items() if item['status'] == 'Missing']
+
             analyzed_workers.append({
                 'worker_id': idx + 1,
                 'box': [wx1, wy1, wx2, wy2],
                 'confidence': worker['confidence'],
                 'compliance_status': compliance_status,
+                'recognition_status': 'UNKNOWN WORKER',
                 'ppe': worker_ppe,
+                'missing_ppe': missing_ppe,
+                'confirmed_violations': confirmed_violations,
             })
 
         return analyzed_workers
@@ -494,9 +513,9 @@ class SafetyYOLOv8Detector:
             if w_label and w_label != 'UNIDENTIFIED' and w_info.get('worker_code'):
                 badge_text = f"{w_label} ({w_info['worker_code']}) | {conf}%"
             elif w_info.get('track_id'):
-                badge_text = f"UNKNOWN [{w_info['track_id']}] | {conf}%"
+                badge_text = f"UNKNOWN WORKER [{w_info['track_id']}] | {conf}%"
             else:
-                badge_text = f"Worker #{wid} | {conf}%"
+                badge_text = f"UNKNOWN WORKER #{wid} | {conf}%"
             badge_text += f" [{status}]"
 
             (tw, _), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
@@ -506,6 +525,18 @@ class SafetyYOLOv8Detector:
             cv2.rectangle(img, (x1, by1), (bx2, by2), color, -1)
             txt_color = (255, 255, 255) if status == 'Non-Compliant' else (0, 0, 0)
             cv2.putText(img, badge_text, (x1 + 4, max(16, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, txt_color, 1, cv2.LINE_AA)
+
+            # Render missing PPE / violation label below top box edge when missing items are confirmed
+            missing_list = w_info.get('missing_ppe') or []
+            if missing_list:
+                short_names = [m.replace('Safety ', '') for m in missing_list]
+                vio_text = "Missing: " + ", ".join(short_names)
+                (vw, _), _ = cv2.getTextSize(vio_text, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+                vy1 = min(h - 20, by2 + 2)
+                vy2 = min(h - 1, vy1 + 18)
+                vx2 = min(w - 1, x1 + vw + 10)
+                cv2.rectangle(img, (x1, vy1), (vx2, vy2), (0, 0, 220), -1)
+                cv2.putText(img, vio_text, (x1 + 4, vy2 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
 
         for ppe in ppe_items:
             x1, y1, x2, y2 = ppe['box']

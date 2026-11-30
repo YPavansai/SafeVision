@@ -123,6 +123,7 @@ class MediaProcessor:
                     prev_w['worker_pk'] = None
                     prev_w['worker_code'] = None
                     prev_w['worker_name'] = 'UNIDENTIFIED'
+                    prev_w['recognition_status'] = 'UNKNOWN WORKER'
                     prev_w['employee_number'] = ''
                     prev_w['identity_confidence'] = 0.0
 
@@ -130,6 +131,7 @@ class MediaProcessor:
                 w_info['worker_pk'] = matched.id
                 w_info['worker_code'] = matched.worker_id
                 w_info['worker_name'] = matched.full_name
+                w_info['recognition_status'] = 'Identified'
                 w_info['employee_number'] = matched.employee_number or matched.worker_id
                 w_info['identity_confidence'] = score
 
@@ -276,13 +278,18 @@ class MediaProcessor:
                 w_info['worker_pk'] = tw.get('worker_pk')
                 w_info['worker_code'] = tw.get('worker_id')
                 w_info['worker_name'] = tw.get('worker_name') or 'UNIDENTIFIED'
+                w_info['recognition_status'] = 'Identified' if tw.get('worker_id') else 'UNKNOWN WORKER'
                 w_info['employee_number'] = tw.get('employee_number') or ''
                 w_info['identity_confidence'] = tw.get('identity_confidence') or 0.0
                 idx_to_track[f"Worker #{w_info['worker_id']}"] = tw
 
-                missing_items = [k for k, v in w_info['ppe'].items() if v['status'] == 'Missing']
-                tw['missing_ppe'] = missing_items
-                tw['ppe'] = {k: v['status'] for k, v in w_info['ppe'].items()}
+                tw['recognition_status'] = w_info['recognition_status']
+                tw['confidence'] = w_info.get('confidence', 0.0)
+                tw['compliance_status'] = w_info.get('compliance_status', 'Unverified')
+                tw['missing_ppe'] = list(w_info.get('missing_ppe') or [])
+                tw['confirmed_violations'] = list(w_info.get('confirmed_violations') or [])
+                tw['ppe'] = {k: v.get('display_status', v['status']) for k, v in w_info['ppe'].items()}
+                tw['ppe_details'] = w_info['ppe']
 
         # Re-render frame annotations if any verified worker identity was attached via tracking
         if any(tw.get('worker_id') for tw in tracked_workers):

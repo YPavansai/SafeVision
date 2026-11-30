@@ -74,13 +74,13 @@ export default function ReportsPage() {
             <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
               <th style={{ padding: '10px' }}>Violation ID</th>
               <th style={{ padding: '10px' }}>Worker ID / Name</th>
-              <th style={{ padding: '10px' }}>Category</th>
+              <th style={{ padding: '10px' }}>Violation / Missing PPE</th>
               <th style={{ padding: '10px' }}>Site / Bldg / Floor / Zone</th>
               <th style={{ padding: '10px' }}>Camera / Track</th>
               <th style={{ padding: '10px' }}>Conf.</th>
               <th style={{ padding: '10px' }}>Date & Time</th>
               <th style={{ padding: '10px' }}>Evidence</th>
-              <th style={{ padding: '10px' }}>Review Status</th>
+              <th style={{ padding: '10px' }}>Status</th>
             </tr>
           </thead>
           <tbody>
@@ -102,7 +102,12 @@ export default function ReportsPage() {
                       <strong>{wName}</strong>
                       <div style={{ fontSize: '0.72rem', color: 'var(--text-dark-muted)' }}>{wId} {v.employee_number_snapshot ? `• ${v.employee_number_snapshot}` : ''}</div>
                     </td>
-                    <td style={{ padding: '10px', fontWeight: 600 }}>{v.violation_type}</td>
+                    <td style={{ padding: '10px', fontWeight: 600 }}>
+                      {v.violation_type}
+                      {v.missing_ppe_category ? (
+                        <div style={{ fontSize: '0.72rem', color: 'var(--rose-primary)' }}>Missing PPE: {v.missing_ppe_category}</div>
+                      ) : null}
+                    </td>
                     <td style={{ padding: '10px', fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>
                       {v.site_id ? `${v.site_id} / ${v.building} / ${v.floor} / ${v.zone}` : v.source_file}
                     </td>

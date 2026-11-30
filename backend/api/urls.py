@@ -6,7 +6,7 @@ from .views import (
     submit_image_analysis_job, get_analysis_job_status, retry_analysis_job,
     get_media_list, analyze_video_frame, ViolationViewSet,
     get_notifications, dashboard_stats, generate_report,
-    ai_system_status, ai_system_config
+    ai_system_status, ai_system_config, pipeline_diagnostics
 )
 
 router = DefaultRouter()
@@ -19,6 +19,7 @@ urlpatterns = [
     path('auth/forgot-password/', forgot_password, name='forgot_password'),
 
     path('system/status/', ai_system_status, name='ai_system_status'),
+    path('system/pipeline-diagnostics/', pipeline_diagnostics, name='pipeline_diagnostics'),
     path('system/settings/', ai_system_config, name='ai_system_config'),
 
     path('attendance/mark/', mark_face_attendance, name='mark_face_attendance'),

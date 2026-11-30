@@ -11,7 +11,7 @@ import {
   AlertCircle,
   Camera
 } from 'lucide-react';
-import api from '../services/api';
+import api, { resolveMediaUrl } from '../services/api';
 
 export default function WorkersPage() {
   const [workers, setWorkers] = useState([]);
@@ -78,17 +78,30 @@ export default function WorkersPage() {
     }
 
     try {
-      const payload = {
-        worker_id: formData.worker_id.trim(),
-        employee_number: (formData.employee_number || `EMP-${formData.worker_id}`).trim(),
-        full_name: formData.full_name.trim(),
-        phone_number: formData.phone_number.trim(),
-        role: formData.role,
-        department: formData.department,
-        joining_date: formData.joining_date,
-      };
-
-      const res = await api.post('/workers/', payload);
+      let res;
+      if (photoFiles.length > 0) {
+        const workerFd = new FormData();
+        workerFd.append('worker_id', formData.worker_id.trim());
+        workerFd.append('employee_number', (formData.employee_number || `EMP-${formData.worker_id}`).trim());
+        workerFd.append('full_name', formData.full_name.trim());
+        workerFd.append('phone_number', formData.phone_number.trim());
+        workerFd.append('role', formData.role);
+        workerFd.append('department', formData.department);
+        workerFd.append('joining_date', formData.joining_date);
+        workerFd.append('photo', photoFiles[0]);
+        res = await api.post('/workers/', workerFd);
+      } else {
+        const payload = {
+          worker_id: formData.worker_id.trim(),
+          employee_number: (formData.employee_number || `EMP-${formData.worker_id}`).trim(),
+          full_name: formData.full_name.trim(),
+          phone_number: formData.phone_number.trim(),
+          role: formData.role,
+          department: formData.department,
+          joining_date: formData.joining_date,
+        };
+        res = await api.post('/workers/', payload);
+      }
 
       let faceMsg = '';
       let faceFailed = false;
@@ -378,8 +391,23 @@ export default function WorkersPage() {
                     <div style={{ fontSize: '0.72rem', color: 'var(--text-dark-muted)' }}>{w.employee_number || '-'}</div>
                   </td>
                   <td style={{ padding: '12px', fontWeight: 600 }}>
-                    {w.full_name}
-                    <div style={{ fontSize: '0.74rem', color: 'var(--text-dark-secondary)' }}>{w.role}</div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      {w.photo ? (
+                        <img
+                          src={resolveMediaUrl(w.photo)}
+                          alt={w.full_name}
+                          style={{ width: '34px', height: '34px', borderRadius: '50%', objectFit: 'cover', border: '1px solid var(--border-dark)' }}
+                        />
+                      ) : (
+                        <div style={{ width: '34px', height: '34px', borderRadius: '50%', background: 'rgba(6, 182, 212, 0.16)', color: 'var(--cyan-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: '0.82rem' }}>
+                          {w.full_name?.[0] || 'W'}
+                        </div>
+                      )}
+                      <div>
+                        {w.full_name}
+                        <div style={{ fontSize: '0.74rem', color: 'var(--text-dark-secondary)' }}>{w.role} • Joined {w.joining_date || '-'}</div>
+                      </div>
+                    </div>
                   </td>
                   <td style={{ padding: '12px', color: 'var(--text-dark-secondary)' }}>{w.department}</td>
                   <td style={{ padding: '12px' }}>

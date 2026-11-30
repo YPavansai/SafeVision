@@ -16,6 +16,7 @@ const ImageAnalysisPage = lazy(() => import('./pages/ImageAnalysisPage'));
 const AlertsPage = lazy(() => import('./pages/AlertsPage'));
 const MediaLibraryPage = lazy(() => import('./pages/MediaLibraryPage'));
 const ReportsPage = lazy(() => import('./pages/ReportsPage'));
+const PipelineDiagnosticsPage = lazy(() => import('./pages/PipelineDiagnosticsPage'));
 
 const PageLoader = () => (
   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '60vh', color: 'var(--cyan-primary)', fontWeight: 600 }}>
@@ -70,6 +71,7 @@ export default function App() {
                   <Route path="/alerts" element={<ProtectedLayout><AlertsPage /></ProtectedLayout>} />
                   <Route path="/media-library" element={<ProtectedLayout><MediaLibraryPage /></ProtectedLayout>} />
                   <Route path="/reports" element={<ProtectedLayout><ReportsPage /></ProtectedLayout>} />
+                  <Route path="/diagnostics" element={<ProtectedLayout><PipelineDiagnosticsPage /></ProtectedLayout>} />
                   <Route path="*" element={<Navigate to="/dashboard" replace />} />
                 </Routes>
               </Suspense>

@@ -1152,3 +1152,210 @@ class ConcurrentMultiAdminStressTestCase(TransactionTestCase):
 
         self.assertTrue(all(r == (200, 200) for r in read_results), f"Read failure: {read_results}")
         self.assertTrue(all(code == 200 for code in ai_results), f"AI upload failure: {ai_results}")
+
+
+class FullCentralWorkerAndPPEMonitoringPipelineTestCase(TestCase):
+    """
+    Tests Complete Central Worker Pipeline (Tests A - F + 14-point Pipeline Diagnostics):
+    Worker Registration -> Central DB -> Face Enrollment -> Face Attendance ->
+    Live Monitoring -> Tracker + ArcFace Identification -> PPE Evaluation ->
+    Violation Event Storage & Auto-Resolution -> Compliance Reports & Unknown Worker isolation.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.admin = User.objects.create_superuser('admin_pipe', 'pipe@test.com', 'SafePass123!')
+        self.client = Client()
+        token = str(RefreshToken.for_user(self.admin).access_token)
+        self.auth = {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+
+        self.entry_cam = Camera.objects.create(
+            camera_id='CAM-PIPE-ENT', camera_name='Gate Entry', site_id='Site-Central',
+            building='HQ', floor='G', zone='Gate-1', purpose='entry', status='Active',
+        )
+        self.mon_cam = Camera.objects.create(
+            camera_id='CAM-PIPE-MON', camera_name='Assembly Bay Cam', site_id='Site-Central',
+            building='Bay-2', floor='2F', zone='Welding Zone', purpose='ppe_monitoring', status='Active',
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    @staticmethod
+    def _to_b64(img):
+        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        assert ok
+        return 'data:image/jpeg;base64,' + base64.b64encode(buf.tobytes()).decode('utf-8')
+
+    def test_pipeline_diagnostics_honest_14_point_report(self):
+        res = self.client.get('/api/system/pipeline-diagnostics/', **self.auth)
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        checks = {c['component']: c for c in data['checks']}
+        self.assertEqual(len(checks), 14)
+        self.assertIn('PPE Detection', checks)
+        # COCO yolov8n.pt lacks native helmet/vest/gloves/boots classes -> must report NOT CONFIGURED, never fake PASS
+        self.assertEqual(checks['PPE Detection']['status'], 'NOT CONFIGURED')
+        self.assertEqual(checks['Worker-to-PPE Association']['status'], 'PASS')
+        self.assertEqual(checks['Violation Database Storage']['status'], 'PASS')
+        self.assertEqual(checks['Compliance Reports API']['status'], 'PASS')
+        self.assertNotIn('face_encoding', json.dumps(data))
+
+    def test_tests_a_to_f_central_worker_to_compliance_reports_integration(self):
+        p1_path = 'media/worker_photos/WhatsApp_Image_2025-07-11_at_21.29.52_17af1a63.jpg'
+        p2_path = 'media/worker_photos/WhatsApp_Image_2026-11-03_at_9.50.30_AM.jpeg'
+        if not (os.path.exists(p1_path) and os.path.exists(p2_path)):
+            self.skipTest('Real worker test photos not present in media/worker_photos/')
+
+        p1 = cv2.imread(p1_path)
+        p2 = cv2.imread(p2_path)
+
+        # Test A: Register Worker A via /api/workers/ -> exists in central DB
+        reg_res = self.client.post(
+            '/api/workers/',
+            json.dumps({
+                'worker_id': 'SV-A01',
+                'full_name': 'Akshay Central',
+                'phone_number': '9876543210',
+                'role': 'Engineer',
+                'department': 'Safety',
+                'joining_date': str(date.today()),
+            }),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(reg_res.status_code, 201)
+        worker_a = Worker.objects.get(worker_id='SV-A01')
+        self.assertNotIn('face_encoding', reg_res.json())
+
+        # Test B: Enroll Worker A's face & record automatic Face Attendance
+        with open(p1_path, 'rb') as f:
+            enr_res = self.client.post(
+                f'/api/workers/{worker_a.pk}/register_face/',
+                {'photos': [SimpleUploadedFile('sv_a01.jpg', f.read(), content_type='image/jpeg')]},
+                **self.auth,
+            )
+        self.assertEqual(enr_res.status_code, 200)
+
+        p1_cam = cv2.resize(p1[550:1150, 150:750], (480, 480))
+        att_res = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'photo_base64': self._to_b64(p1_cam), 'type': 'entry', 'camera_id': 'CAM-PIPE-ENT'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(att_res.status_code, 200)
+        self.assertEqual(att_res.json()['worker']['worker_id'], 'SV-A01')
+        self.assertEqual(Attendance.objects.get(worker=worker_a).attendance_mode, 'FACE_RECOGNITION')
+
+        # Test C, D, E, F: Live Monitoring frame with multi-worker (Registered Worker A + Unknown p2) + PPE capability
+        # Compose dual-worker scene where Worker A wears full PPE and Unknown p2 is missing helmet
+        # Also run yolo_detector PPE check cleanly with supported_capabilities enabled for test
+        from api.views import processor
+        orig_caps = dict(processor.detector.supported_capabilities)
+        processor.detector.supported_capabilities.update({'helmet': True, 'safety_vest': True, 'gloves': True, 'boots': True})
+
+        scene = np.full((520, 760, 3), 185, dtype=np.uint8)
+        scene[40:300, 70:310] = cv2.resize(p1[550:1150, 150:750], (240, 260))
+        scene[40:300, 440:680] = cv2.resize(p2[150:1100, 150:1100], (240, 260))
+
+        # Patch only raw YOLO detections (simulate Worker A + Unknown worker bounding boxes + Worker A's PPE items)
+        # while exercising real ArcFace face recognition, real ByteTrack tracking, real spatial PPE association,
+        # real Violation DB storage, auto-resolution, and Compliance Reports retrieval!
+        def _fake_yolo_call(img_np, verbose=False, conf=0.35, imgsz=480, device='cpu'):
+            return []
+
+        mock_detections_frame1 = [
+            {'label': 'Worker', 'confidence': 93.0, 'box': [50, 30, 330, 480]},   # Left: Worker A (compliant)
+            {'label': 'Worker', 'confidence': 91.0, 'box': [420, 30, 700, 480]},  # Right: Unknown (missing helmet)
+            {'label': 'Helmet', 'confidence': 95.0, 'box': [135, 25, 245, 110]},
+            {'label': 'Safety Vest', 'confidence': 92.0, 'box': [100, 180, 280, 330]},
+            {'label': 'Gloves', 'confidence': 89.0, 'box': [60, 280, 110, 340]},
+            {'label': 'Boots', 'confidence': 88.0, 'box': [120, 410, 260, 475]},
+            # Right worker has vest, gloves, boots -> NO helmet!
+            {'label': 'Safety Vest', 'confidence': 90.0, 'box': [470, 180, 650, 330]},
+            {'label': 'Gloves', 'confidence': 87.0, 'box': [430, 280, 480, 340]},
+            {'label': 'Boots', 'confidence': 86.0, 'box': [490, 410, 630, 475]},
+        ]
+
+        try:
+            def _detect_with_mock_boxes(img_arg, confidence_threshold=0.35):
+                h_i, w_i = img_arg.shape[:2]
+                ann = img_arg.copy()
+                workers = [d for d in mock_detections_frame1 if d['label'] == 'Worker']
+                ppe_items = [d for d in mock_detections_frame1 if d['label'] in ('Helmet', 'Safety Vest', 'Gloves', 'Boots')]
+                wa = processor.detector.associate_ppe_to_workers(workers, ppe_items, (h_i, w_i))
+                vios = processor.detector.evaluate_safety_violations(wa, [])
+                processor.detector.render_annotations(ann, wa, ppe_items, [], [])
+                return ann, mock_detections_frame1, vios, wa
+
+            with patch.object(processor.detector, 'detect_image', side_effect=_detect_with_mock_boxes):
+                f1 = self.client.post(
+                    '/api/analysis/video-frame/',
+                    json.dumps({'photo_base64': self._to_b64(scene), 'camera_id': 'CAM-PIPE-MON', 'frame_num': 0}),
+                    content_type='application/json',
+                    **self.auth,
+                )
+            self.assertEqual(f1.status_code, 200)
+            payload1 = f1.json()
+            tws = payload1['tracked_workers']
+            self.assertEqual(len(tws), 2)
+
+            # Verify Worker A identified accurately as SV-A01 and Compliant; Unknown NOT assigned SV-A01
+            identified = next((t for t in tws if t.get('worker_id') == 'SV-A01'), None)
+            unknown_t = next((t for t in tws if not t.get('worker_id')), None)
+            self.assertIsNotNone(identified)
+            self.assertIsNotNone(unknown_t)
+            self.assertEqual(identified['compliance_status'], 'Compliant')
+            self.assertEqual(unknown_t['recognition_status'], 'UNKNOWN WORKER')
+            self.assertEqual(unknown_t['compliance_status'], 'Non-Compliant')
+            self.assertIn('Safety Helmet', unknown_t['missing_ppe'])
+            self.assertEqual(unknown_t['ppe']['helmet'], 'MISSING')
+            self.assertEqual(identified['ppe']['helmet'], 'PRESENT')
+
+            # Confirmed violation persisted as UNIDENTIFIED (UNKNOWN WORKER) at CAM-PIPE-MON site/zone
+            vios_db = self.client.get('/api/violations/', **self.auth).json()
+            v_list = vios_db.get('results', []) if isinstance(vios_db, dict) else vios_db
+            self.assertEqual(len(v_list), 1)
+            self.assertEqual(v_list[0]['worker_id_snapshot'], 'UNIDENTIFIED')
+            self.assertEqual(v_list[0]['violation_type'], 'Helmet Missing')
+            self.assertEqual(v_list[0]['missing_ppe_category'], 'Safety Helmet')
+            self.assertEqual(v_list[0]['site_id'], 'Site-Central')
+            self.assertEqual(v_list[0]['zone'], 'Welding Zone')
+            self.assertTrue(bool(v_list[0]['evidence_image_path']))
+
+            # Now test compliance restoration auto-resolution: give right worker a helmet too!
+            def _detect_compliant(img_arg, confidence_threshold=0.35):
+                h_i, w_i = img_arg.shape[:2]
+                ann = img_arg.copy()
+                all_boxes = mock_detections_frame1 + [{'label': 'Helmet', 'confidence': 94.0, 'box': [505, 25, 615, 110]}]
+                workers = [d for d in all_boxes if d['label'] == 'Worker']
+                ppe_items = [d for d in all_boxes if d['label'] in ('Helmet', 'Safety Vest', 'Gloves', 'Boots')]
+                wa = processor.detector.associate_ppe_to_workers(workers, ppe_items, (h_i, w_i))
+                vios = processor.detector.evaluate_safety_violations(wa, [])
+                processor.detector.render_annotations(ann, wa, ppe_items, [], [])
+                return ann, all_boxes, vios, wa
+
+            with patch.object(processor.detector, 'detect_image', side_effect=_detect_compliant):
+                f2 = self.client.post(
+                    '/api/analysis/video-frame/',
+                    json.dumps({'photo_base64': self._to_b64(scene), 'camera_id': 'CAM-PIPE-MON', 'frame_num': 1}),
+                    content_type='application/json',
+                    **self.auth,
+                )
+            self.assertEqual(f2.status_code, 200)
+            vio_obj = Violation.objects.get(violation_id=v_list[0]['violation_id'])
+            self.assertEqual(vio_obj.status, 'Resolved')
+            self.assertEqual(vio_obj.resolved_by, 'System (Compliance Restored)')
+
+            # Generate Compliance Report and verify it succeeds with 1 persisted violation
+            rep_res = self.client.post(
+                '/api/reports/',
+                json.dumps({'report_type': 'violations_export', 'file_format': 'csv'}),
+                content_type='application/json',
+                **self.auth,
+            )
+            self.assertEqual(rep_res.status_code, 200)
+            self.assertEqual(rep_res.json()['report']['record_count'], 1)
+        finally:
+            processor.detector.supported_capabilities = orig_caps
