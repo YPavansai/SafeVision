@@ -6,7 +6,7 @@ import os
 import re
 import uuid
 from pathlib import Path
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 import cv2
 import numpy as np
 from django.core.files.base import ContentFile
@@ -90,11 +90,18 @@ def validate_and_prepare_image(uploaded_file, max_bytes=MAX_IMAGE_BYTES):
     try:
         with Image.open(io.BytesIO(file_bytes)) as pil_img:
             pil_img.verify()
+        # Apply EXIF orientation transpose so mobile portrait photos aren't rotated sideways/upside-down
+        with Image.open(io.BytesIO(file_bytes)) as pil_img2:
+            transposed = ImageOps.exif_transpose(pil_img2)
+            if transposed.mode != 'RGB':
+                transposed = transposed.convert('RGB')
+            decoded = cv2.cvtColor(np.array(transposed), cv2.COLOR_RGB2BGR)
     except (UnidentifiedImageError, Exception) as exc:
         raise ValueError("Uploaded file is corrupted or not a valid image.") from exc
 
-    nparr = np.frombuffer(file_bytes, np.uint8)
-    decoded = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if decoded is None or decoded.size == 0:
+        nparr = np.frombuffer(file_bytes, np.uint8)
+        decoded = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
     if decoded is None or decoded.size == 0:
         raise ValueError("Uploaded file is corrupted or could not be decoded as an image.")
 

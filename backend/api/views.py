@@ -53,9 +53,10 @@ from .cv.face_recognizer import ArcFaceRecognizer
 
 logger = logging.getLogger('safevision.views')
 sec_logger = logging.getLogger('safevision.security')
+face_logger = logging.getLogger('safevision.face')
 
 processor = MediaProcessor()
-face_engine = ArcFaceRecognizer()
+face_engine = processor.face_recognizer
 
 
 def _invalidate_dashboard_cache():
@@ -328,7 +329,7 @@ def ai_system_config(request):
             if 'frame_skip' in request.data:
                 config.frame_skip = max(0, min(10, int(request.data['frame_skip'])))
             if 'face_recognition_threshold' in request.data:
-                config.face_recognition_threshold = max(55.0, min(98.0, float(request.data['face_recognition_threshold'])))
+                config.face_recognition_threshold = max(45.0, min(98.0, float(request.data['face_recognition_threshold'])))
             if 'violation_cooldown_seconds' in request.data:
                 config.violation_cooldown_seconds = max(5, min(600, int(request.data['violation_cooldown_seconds'])))
             if 'attendance_cooldown_seconds' in request.data:
@@ -445,6 +446,7 @@ class WorkerViewSet(viewsets.ModelViewSet):
 
         accepted_faces = []
         rejected_reasons = []
+        primary_error_code = None
         other_workers = list(
             Worker.objects.filter(is_active=True, face_enrolled=True)
             .exclude(pk=worker.pk)
@@ -452,58 +454,95 @@ class WorkerViewSet(viewsets.ModelViewSet):
         )
 
         for img, label in decoded_samples:
-            details = face_engine.extract_embedding_with_details(img, allow_fallback=False)
-            if not details or not details['embedding']:
-                rejected_reasons.append(f"{label}: No clear face detected")
+            details = face_engine.analyze_face_for_recognition(img, allow_fallback=False)
+            if not details.get('ok'):
+                err_code = details.get('error_code') or 'FACE_NOT_DETECTED'
+                primary_error_code = primary_error_code or err_code
+                rejected_reasons.append(f"{label} [{err_code}]: {details.get('error_detail')}")
+                face_logger.warning("Enrollment rejected worker=%s sample=%s code=%s detail=%s", worker.worker_id, label, err_code, details.get('error_detail'))
                 continue
 
             q = details['quality']
-            if not q.get('is_sharp', False) and q.get('blur_score', 0) < 10.0:
-                rejected_reasons.append(f"{label}: Image too blurry (blur={q['blur_score']})")
+            if not q.get('is_sharp', False) and q.get('blur_score', 0) < 6.0:
+                primary_error_code = primary_error_code or 'FACE_NOT_DETECTED'
+                rejected_reasons.append(f"{label} [LOW_SHARPNESS]: Image too blurry (blur={q['blur_score']})")
                 continue
 
-            # Duplicate worker biometric check (>= 92% match against another active worker)
+            if not details.get('embedding') or len(details['embedding']) != ArcFaceRecognizer.EMBEDDING_DIM:
+                primary_error_code = primary_error_code or 'EMBEDDING_GENERATION_FAILED'
+                rejected_reasons.append(f"{label} [EMBEDDING_GENERATION_FAILED]: Invalid ArcFace embedding dimensions")
+                continue
+
+            # Duplicate worker biometric check (>= 88% ArcFace match against another active worker)
             dup_worker, dup_score, _ = face_engine.match_worker_with_diagnostics(
-                details['embedding'], other_workers, threshold=92.0, min_margin=0.0
+                details['embedding'], other_workers, threshold=88.0, min_margin=0.0
             )
             if dup_worker is not None:
+                face_logger.warning(
+                    "Enrollment biometric duplicate conflict: target=%s matched existing=%s score=%.1f%%",
+                    worker.worker_id, dup_worker.worker_id, dup_score,
+                )
                 return Response({
-                    'error': f"Biometric conflict: face closely matches existing registered worker {dup_worker.full_name} ({dup_worker.worker_id}) at {dup_score}%."
+                    'error': f"Biometric conflict: face closely matches existing registered worker {dup_worker.full_name} ({dup_worker.worker_id}) at {dup_score}%.",
+                    'error_code': 'DUPLICATE_BIOMETRIC_CONFLICT',
                 }, status=409)
 
             accepted_faces.append((details, sanitize_text(label, max_len=30)))
 
         if not accepted_faces:
             return Response({
-                'error': 'No clear, sharp face detected in uploaded image(s). ' + '; '.join(rejected_reasons)
+                'error': 'Face enrollment failed: ' + '; '.join(rejected_reasons),
+                'error_code': primary_error_code or 'FACE_NOT_DETECTED',
             }, status=400)
 
-        with transaction.atomic():
-            for details, label in accepted_faces:
-                WorkerFace.objects.create(
-                    worker=worker,
-                    embedding_vector=details['embedding'],
-                    embedding_hash=details['embedding_hash'],
-                    quality_score=details['quality']['quality_score'],
-                    lighting_status=details['quality']['lighting_status'],
-                    angle_label=label,
-                    is_aligned=details['is_aligned'],
+        try:
+            with transaction.atomic():
+                for details, label in accepted_faces:
+                    WorkerFace.objects.create(
+                        worker=worker,
+                        embedding_vector=details['embedding'],
+                        embedding_hash=details['embedding_hash'],
+                        quality_score=details['quality']['quality_score'],
+                        lighting_status=details['quality']['lighting_status'],
+                        angle_label=label,
+                        is_aligned=details['is_aligned'],
+                    )
+
+                all_embeddings = list(
+                    WorkerFace.objects.filter(worker=worker)
+                    .exclude(embedding_vector__isnull=True)
+                    .values_list('embedding_vector', flat=True)
                 )
+                centroid = ArcFaceRecognizer.compute_centroid_embedding(all_embeddings)
+                worker.face_encoding = centroid or accepted_faces[0][0]['embedding']
+                worker.face_enrolled = True
+                worker.save(update_fields=['face_encoding', 'face_enrolled', 'updated_at'])
 
-            all_embeddings = list(
-                WorkerFace.objects.filter(worker=worker)
-                .exclude(embedding_vector__isnull=True)
-                .values_list('embedding_vector', flat=True)
-            )
-            centroid = ArcFaceRecognizer.compute_centroid_embedding(all_embeddings)
-            worker.face_encoding = centroid or accepted_faces[0][0]['embedding']
-            worker.face_enrolled = True
-            worker.save(update_fields=['face_encoding', 'face_enrolled', 'updated_at'])
+            # Verification readback from DB
+            verified_worker = Worker.objects.get(pk=worker.pk)
+            if not verified_worker.face_enrolled or not verified_worker.face_encoding or len(verified_worker.face_encoding) != ArcFaceRecognizer.EMBEDDING_DIM:
+                return Response({
+                    'error': 'Embedding saved verification check failed after DB persistence.',
+                    'error_code': 'ATTENDANCE_RECORDING_FAILED',
+                }, status=500)
+        except Exception as exc:
+            face_logger.error("Failed storing face enrollment for %s: %s", worker.worker_id, exc)
+            return Response({
+                'error': f'Database storage failed during face enrollment: {exc}',
+                'error_code': 'ATTENDANCE_RECORDING_FAILED',
+            }, status=500)
 
+        face_logger.info(
+            "Enrolled worker=%s (%s) samples=%d dim=%d align=%s",
+            worker.worker_id, worker.full_name, len(accepted_faces),
+            len(verified_worker.face_encoding), accepted_faces[0][0].get('alignment_method'),
+        )
         return Response({
             'message': f'Enrolled {len(accepted_faces)} biometric face template(s) for {worker.full_name}.',
             'worker_id': worker.worker_id,
             'enrolled_count': worker.registered_faces.count(),
+            'embedding_dim': len(verified_worker.face_encoding),
+            'model_name': ArcFaceRecognizer.MODEL_LABEL,
             'rejected': rejected_reasons,
             'quality': accepted_faces[0][0]['quality'],
         })
@@ -571,14 +610,20 @@ def mark_face_attendance(request):
         return Response({'error': "Attendance type must be 'entry' or 'exit'."}, status=400)
 
     if not photo_data:
-        return Response({'error': 'Camera frame snapshot is required'}, status=400)
+        return Response({
+            'error': 'Camera frame snapshot is required',
+            'error_code': 'FRAME_NOT_AVAILABLE',
+        }, status=400)
 
     # Enforce configured Entry / Exit monitoring point rules when camera_id is supplied
     if request.data.get('camera_id') and camera is None:
         return Response({'error': f"Camera '{request.data.get('camera_id')}' is not registered."}, status=404)
     if camera is not None:
         if camera.status != 'Active':
-            return Response({'error': f"Camera {camera.camera_id} is currently {camera.status}."}, status=400)
+            return Response({
+                'error': f"Camera {camera.camera_id} is currently {camera.status}.",
+                'error_code': 'CAMERA_UNAVAILABLE',
+            }, status=400)
         if camera.purpose == 'ppe_monitoring':
             return Response({
                 'error': f"Camera {camera.camera_id} is configured for PPE Monitoring, not Entry/Exit attendance."
@@ -595,7 +640,8 @@ def mark_face_attendance(request):
     try:
         img = decode_base64_image(photo_data)
     except ValueError as exc:
-        return Response({'error': str(exc)}, status=400)
+        face_logger.warning("Attendance decode failed [FRAME_NOT_AVAILABLE]: %s", exc)
+        return Response({'error': str(exc), 'error_code': 'FRAME_NOT_AVAILABLE'}, status=400)
 
     try:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -606,13 +652,11 @@ def mark_face_attendance(request):
         face_threshold = cfg.face_recognition_threshold if cfg else ArcFaceRecognizer.DEFAULT_THRESHOLD
         cooldown_secs = cfg.attendance_cooldown_seconds if cfg else 60
 
-        details = face_engine.extract_embedding_with_details(img, allow_fallback=False)
-        face_box = details['box'] if details else None
-        embedding = details['embedding'] if details else None
-        quality = details['quality'] if details else {'lighting_status': lighting_status, 'face_detected': False, 'liveness_passed': False}
-
         workers = list(Worker.objects.filter(is_active=True).prefetch_related('registered_faces'))
         match_diag = {}
+        face_box = None
+        embedding = None
+        quality = {'lighting_status': lighting_status, 'face_detected': False, 'liveness_passed': False}
 
         if simulate_worker_id == 'UNKNOWN_DEMO':
             matched_worker = None
@@ -620,29 +664,56 @@ def mark_face_attendance(request):
         elif simulate_worker_id:
             matched_worker = Worker.objects.filter(worker_id=simulate_worker_id, is_active=True).first()
             score = 94.8 if matched_worker else 0.0
-        elif face_box is not None and embedding is not None:
+        else:
+            details = face_engine.analyze_face_for_recognition(img, allow_fallback=False)
+            if not details.get('ok'):
+                err_code = details.get('error_code') or 'FACE_NOT_DETECTED'
+                face_logger.info(
+                    "Attendance pipeline stopped code=%s cam=%s detail=%s",
+                    err_code, camera.camera_id if camera else 'DEFAULT', details.get('error_detail'),
+                )
+                status_map = {
+                    'FRAME_NOT_AVAILABLE': 'FrameError',
+                    'FACE_NOT_DETECTED': 'NoFace',
+                    'FACE_ALIGNMENT_FAILED': 'AlignmentFailed',
+                    'EMBEDDING_GENERATION_FAILED': 'EmbeddingFailed',
+                    'RECOGNITION_FAILED': 'RecognitionFailed',
+                }
+                title_map = {
+                    'FRAME_NOT_AVAILABLE': 'FRAME NOT AVAILABLE',
+                    'FACE_NOT_DETECTED': 'NO FACE DETECTED',
+                    'FACE_ALIGNMENT_FAILED': 'FACE ALIGNMENT FAILED',
+                    'EMBEDDING_GENERATION_FAILED': 'EMBEDDING GENERATION FAILED',
+                    'RECOGNITION_FAILED': 'RECOGNITION MODEL ERROR',
+                }
+                return Response({
+                    'status': status_map.get(err_code, 'RecognitionFailed'),
+                    'error_code': err_code,
+                    'title': title_map.get(err_code, 'RECOGNITION FAILED'),
+                    'match_confidence': '0.0%',
+                    'message': details.get('error_detail') or 'Face analysis failed.',
+                    'quality_metrics': details.get('quality') or {
+                        'lighting_status': lighting_status,
+                        'face_detected': err_code != 'FACE_NOT_DETECTED',
+                    },
+                }, status=200 if err_code == 'FACE_NOT_DETECTED' else (500 if err_code in ('EMBEDDING_GENERATION_FAILED', 'RECOGNITION_FAILED') else 200))
+
+            face_box = details['box']
+            embedding = details['embedding']
+            quality = details['quality']
             if not quality.get('liveness_passed', True):
                 return Response({
                     'status': 'LivenessFailed',
+                    'error_code': 'RECOGNITION_FAILED',
                     'title': 'QUALITY / LIVENESS CHECK FAILED',
                     'match_confidence': '0.0%',
                     'message': 'Live face check failed: ' + '; '.join(quality.get('liveness_reasons', ['Low frame quality'])),
                     'quality_metrics': quality,
                 }, status=200)
+
             matched_worker, score, match_diag = face_engine.match_worker_with_diagnostics(
                 embedding, workers, threshold=face_threshold
             )
-        else:
-            return Response({
-                'status': 'NoFace',
-                'title': 'NO FACE DETECTED',
-                'match_confidence': '0.0%',
-                'message': 'No human face detected in camera frame. Please position yourself facing the camera.',
-                'quality_metrics': {
-                    'lighting_status': lighting_status,
-                    'face_detected': False,
-                },
-            }, status=200)
 
         # Unrecognized or ambiguous individual -> NEVER force a registered worker identity
         if not matched_worker or (not simulate_worker_id and score < face_threshold):
@@ -660,13 +731,14 @@ def mark_face_attendance(request):
 
             return Response({
                 'status': 'Unrecognized',
+                'error_code': 'UNKNOWN_WORKER',
                 'title': 'UNKNOWN PERSON DETECTED',
                 'match_confidence': f"{round(score, 1)}%",
-                'message': 'Face does not reliably match any registered active worker. Classified as UNKNOWN.',
+                'message': 'Face detected, but identity does not reliably match any registered active worker. Classified as UNKNOWN.',
                 'diagnostics': match_diag,
                 'quality_metrics': {
                     'lighting_status': lighting_status,
-                    'face_detected': face_box is not None,
+                    'face_detected': True if simulate_worker_id == 'UNKNOWN_DEMO' else (face_box is not None),
                     'liveness_passed': quality.get('liveness_passed', False),
                 },
             }, status=200)
@@ -677,22 +749,26 @@ def mark_face_attendance(request):
         defaults = {
             'worker_name_snapshot': matched_worker.full_name,
             'employee_number_snapshot': matched_worker.employee_number or matched_worker.worker_id,
+            'attendance_mode': 'FACE_RECOGNITION',
+            'marked_by': request.user.username,
         }
 
         def _mutate_face_att(attendance):
             if attendance_type == 'entry':
                 if attendance.entry_time and attendance.status in ['Present', 'Completed']:
                     return Response({
+                        'status': 'Recognized',
                         'message': f'Worker {matched_worker.worker_id} ({matched_worker.full_name}) already checked in today.',
                         'worker': WorkerSerializer(matched_worker).data,
                         'attendance': AttendanceSerializer(attendance).data,
                         'already_checked_in': True,
+                        'recognition_method': 'FACE_RECOGNITION',
                         'match_confidence': f"{round(score, 1)}%",
                     })
 
                 attendance.entry_time = now
                 attendance.status = 'Present'
-                attendance.attendance_mode = 'Automatic'
+                attendance.attendance_mode = 'FACE_RECOGNITION'
                 attendance.marked_by = request.user.username
                 attendance.entry_camera = camera
                 attendance.entry_camera_id_snapshot = cam_id_snap
@@ -702,27 +778,31 @@ def mark_face_attendance(request):
             else:
                 if attendance is None or not attendance.entry_time:
                     return Response({
-                        'error': f'No active entry session found today for {matched_worker.full_name}. Check-in is required before check-out.'
+                        'error': f'No active entry session found today for {matched_worker.full_name}. Check-in is required before check-out.',
+                        'error_code': 'ATTENDANCE_RECORDING_FAILED',
                     }, status=400)
                 if attendance.status == 'Completed' and attendance.exit_time:
                     elapsed_since_exit = (now - attendance.exit_time).total_seconds()
                     if elapsed_since_exit < cooldown_secs:
                         return Response({
+                            'status': 'Recognized',
                             'message': f'Worker {matched_worker.worker_id} already checked out.',
                             'worker': WorkerSerializer(matched_worker).data,
                             'attendance': AttendanceSerializer(attendance).data,
                             'already_checked_out': True,
+                            'recognition_method': 'FACE_RECOGNITION',
                             'match_confidence': f"{round(score, 1)}%",
                         })
                     return Response({
-                        'error': f'Attendance session for {matched_worker.full_name} is already closed for today.'
+                        'error': f'Attendance session for {matched_worker.full_name} is already closed for today.',
+                        'error_code': 'ATTENDANCE_RECORDING_FAILED',
                     }, status=400)
 
                 attendance.exit_time = now
                 duration = (now - attendance.entry_time).total_seconds() / 3600.0
                 attendance.total_hours = round(max(0.01, duration), 2)
                 attendance.status = 'Completed'
-                attendance.attendance_mode = 'Automatic'
+                attendance.attendance_mode = 'FACE_RECOGNITION'
                 attendance.marked_by = request.user.username
                 attendance.exit_camera = camera
                 attendance.exit_camera_id_snapshot = cam_id_snap
@@ -734,16 +814,30 @@ def mark_face_attendance(request):
 
             return (msg, attendance)
 
-        outcome = _run_attendance_transaction(matched_worker, today, attendance_type, defaults, _mutate_face_att)
+        try:
+            outcome = _run_attendance_transaction(matched_worker, today, attendance_type, defaults, _mutate_face_att)
+        except Exception as db_exc:
+            face_logger.error("Attendance DB recording failed for worker=%s: %s", matched_worker.worker_id, db_exc)
+            return Response({
+                'error': 'Failed to save attendance record to database.',
+                'error_code': 'ATTENDANCE_RECORDING_FAILED',
+            }, status=500)
+
         if isinstance(outcome, Response):
             return outcome
         msg, attendance = outcome
 
         _invalidate_dashboard_cache()
+        face_logger.info(
+            "Attendance recorded [FACE_RECOGNITION] action=%s worker=%s conf=%.1f%% cam=%s",
+            attendance_type, matched_worker.worker_id, score, cam_id_snap or 'DEFAULT',
+        )
         return Response({
+            'status': 'Recognized',
             'message': msg,
             'worker': WorkerSerializer(matched_worker).data,
             'attendance': AttendanceSerializer(attendance).data,
+            'recognition_method': 'FACE_RECOGNITION',
             'match_confidence': f"{round(score, 1)}%",
             'liveness_verified': True,
             'quality_metrics': {
@@ -754,7 +848,10 @@ def mark_face_attendance(request):
         })
     except Exception as exc:
         logger.error("Attendance processing error: %s", exc)
-        return Response({'error': 'Attendance processing failed due to an internal error.'}, status=500)
+        return Response({
+            'error': 'Attendance processing failed due to an internal error.',
+            'error_code': 'RECOGNITION_FAILED',
+        }, status=500)
 
 
 mark_face_attendance.throttle_scope = 'ai_inference'
@@ -1017,11 +1114,19 @@ def submit_image_analysis_job(request):
         return Response({'error': 'Image file or sample image_name is required.'}, status=400)
 
     file_hash = compute_file_sha256(input_path)
-    cached_job = AnalysisJob.objects.filter(file_hash=file_hash, status='Completed').order_by('-completed_at').first()
-    if cached_job and cached_job.result:
+    existing_job = AnalysisJob.objects.filter(
+        file_hash=file_hash, status__in=['Pending', 'Processing', 'Completed']
+    ).order_by('-created_at').first()
+    if existing_job and (existing_job.status in ('Pending', 'Processing') or existing_job.result):
+        if media_obj and existing_job.media_file_id != media_obj.id:
+            try:
+                media_obj.delete()
+            except Exception:
+                pass
         return Response({
-            'job': AnalysisJobSerializer(cached_job).data,
-            'cached': True,
+            'job': AnalysisJobSerializer(existing_job).data,
+            'cached': existing_job.status == 'Completed',
+            'deduplicated': True,
         }, status=200)
 
     job = AnalysisJob.objects.create(
@@ -1179,8 +1284,10 @@ def analyze_video_frame(request):
             v_type = v.get('type', 'Helmet Missing')
             if v_type not in dict(Violation.VIOLATION_TYPES):
                 v_type = 'Fire Hazard' if 'Fire' in v_type or 'Smoke' in v_type else 'Helmet Missing'
-            actor_key = w_obj.worker_id if w_obj else (v.get('tracking_id') or 'SITE')
-            ev_cache_key = f"vio_ev:{session_key}:{actor_key}:{v_type}"
+            actor_key = str(w_obj.worker_id if w_obj else (v.get('tracking_id') or 'SITE')).replace(' ', '_')
+            v_slug = str(v_type).replace(' ', '_')
+            s_slug = str(session_key).replace(' ', '_')
+            ev_cache_key = f"vio_ev:{s_slug}:{actor_key}:{v_slug}"
             active_violation_keys.add(ev_cache_key)
             vio_obj, created = _create_violation_with_cooldown(
                 violation_type=v_type,
@@ -1203,10 +1310,11 @@ def analyze_video_frame(request):
             })
 
     # If tracked workers exist without a specific violation type, reset lifecycle key so re-offense starts new event
+    s_slug = str(session_key).replace(' ', '_')
     for tw in res.get('tracked_workers', []):
-        actor_key = tw.get('worker_id') or tw.get('track_id')
+        actor_key = str(tw.get('worker_id') or tw.get('track_id')).replace(' ', '_')
         for v_type in ('Helmet Missing', 'Safety Vest Missing', 'Gloves Missing', 'Boots Missing'):
-            k = f"vio_ev:{session_key}:{actor_key}:{v_type}"
+            k = f"vio_ev:{s_slug}:{actor_key}:{v_type.replace(' ', '_')}"
             if k not in active_violation_keys:
                 cache.delete(k)
 

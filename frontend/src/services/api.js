@@ -40,12 +40,17 @@ let isRefreshing = false;
 let refreshSubscribers = [];
 
 function onRefreshed(newToken) {
-  refreshSubscribers.forEach((cb) => cb(newToken));
+  refreshSubscribers.forEach(({ resolve }) => resolve(newToken));
   refreshSubscribers = [];
 }
 
-function addRefreshSubscriber(cb) {
-  refreshSubscribers.push(cb);
+function onRefreshFailed(err) {
+  refreshSubscribers.forEach(({ reject }) => reject(err));
+  refreshSubscribers = [];
+}
+
+function addRefreshSubscriber(resolve, reject) {
+  refreshSubscribers.push({ resolve, reject });
 }
 
 function clearAuthAndRedirect() {
@@ -71,11 +76,14 @@ api.interceptors.response.use(
       }
 
       if (isRefreshing) {
-        return new Promise((resolve) => {
-          addRefreshSubscriber((newAccessToken) => {
-            originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
-            resolve(api(originalRequest));
-          });
+        return new Promise((resolve, reject) => {
+          addRefreshSubscriber(
+            (newAccessToken) => {
+              originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
+              resolve(api(originalRequest));
+            },
+            (subErr) => reject(subErr)
+          );
         });
       }
 
@@ -93,7 +101,7 @@ api.interceptors.response.use(
         originalRequest.headers.Authorization = `Bearer ${access}`;
         return api(originalRequest);
       } catch (refreshErr) {
-        refreshSubscribers = [];
+        onRefreshFailed(refreshErr);
         clearAuthAndRedirect();
         return Promise.reject(refreshErr);
       } finally {

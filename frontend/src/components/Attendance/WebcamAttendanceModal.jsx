@@ -14,8 +14,19 @@ import {
 } from 'lucide-react';
 import api from '../../services/api';
 
+const RECOGNITION_SUCCESS_STATUSES = new Set(['Recognized']);
+const NON_FINAL_STATUSES = new Set([
+  'Unrecognized',
+  'NoFace',
+  'LivenessFailed',
+  'AlignmentFailed',
+  'EmbeddingFailed',
+  'RecognitionFailed',
+  'FrameError',
+]);
+
 export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry', onSuccess }) {
-  const [cameraStatus, setCameraStatus] = useState('initializing'); // initializing | ready | permission_denied | unavailable
+  const [cameraStatus, setCameraStatus] = useState('initializing'); // initializing | ready | CAMERA_PERMISSION_DENIED | CAMERA_UNAVAILABLE
   const [cameraErrorMsg, setCameraErrorMsg] = useState('');
   const [videoDevices, setVideoDevices] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
@@ -23,19 +34,20 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
   const [selectedCameraId, setSelectedCameraId] = useState('');
   const [autoScan, setAutoScan] = useState(true);
   const [result, setResult] = useState(null);
-  const [error, setError] = useState('');
+  const [errorState, setErrorState] = useState(null); // { code, message }
   const [loading, setLoading] = useState(false);
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const inFlightRef = useRef(false);
   const completedSessionRef = useRef(false);
+  const readyCheckTimerRef = useRef(null);
 
   useEffect(() => {
     if (isOpen) {
       completedSessionRef.current = false;
       setResult(null);
-      setError('');
+      setErrorState(null);
       fetchGateCameras();
       initDevicesAndCamera();
     } else {
@@ -75,8 +87,8 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
 
   const initDevicesAndCamera = async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCameraStatus('unavailable');
-      setCameraErrorMsg('Camera Unavailable: This browser or insecure HTTP context does not support webcam access.');
+      setCameraStatus('CAMERA_UNAVAILABLE');
+      setCameraErrorMsg('[CAMERA_UNAVAILABLE] This browser or non-HTTPS origin does not expose webcam access.');
       return;
     }
     await startCamera(selectedDeviceId);
@@ -92,7 +104,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
     stopCamera();
     setCameraStatus('initializing');
     setCameraErrorMsg('');
-    setError('');
+    setErrorState(null);
     try {
       const constraints = {
         video: deviceId
@@ -107,32 +119,57 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
         return;
       }
       vid.srcObject = stream;
+
+      const confirmDimensions = () => {
+        if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+          setCameraStatus('ready');
+          return true;
+        }
+        return false;
+      };
+
       vid.onloadedmetadata = async () => {
         try {
           await vid.play();
         } catch {
-          // Ignore autoplay promise rejection if muted already handles it
+          // Autoplay promise handled cleanly on muted inline video
         }
-        if (vid.videoWidth > 0 && vid.videoHeight > 0) {
-          setCameraStatus('ready');
-        } else {
-          setCameraStatus('unavailable');
-          setCameraErrorMsg('Camera Unavailable: Video stream opened with zero frame dimensions.');
-        }
+        if (confirmDimensions()) return;
+        // Wait for loadeddata / canplay or brief dimension stabilization
+        let attempts = 0;
+        readyCheckTimerRef.current = setInterval(() => {
+          attempts += 1;
+          if (confirmDimensions()) {
+            clearInterval(readyCheckTimerRef.current);
+            readyCheckTimerRef.current = null;
+          } else if (attempts >= 20) {
+            clearInterval(readyCheckTimerRef.current);
+            readyCheckTimerRef.current = null;
+            setCameraStatus('CAMERA_UNAVAILABLE');
+            setCameraErrorMsg('[CAMERA_UNAVAILABLE] Webcam opened with zero video dimensions.');
+          }
+        }, 120);
       };
+
+      vid.onloadeddata = () => confirmDimensions();
+      vid.oncanplay = () => confirmDimensions();
     } catch (err) {
       const name = err?.name || '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setCameraStatus('permission_denied');
-        setCameraErrorMsg('Camera Permission Denied: Please allow webcam access in browser settings and click Retry Camera.');
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+        setCameraStatus('CAMERA_PERMISSION_DENIED');
+        setCameraErrorMsg('[CAMERA_PERMISSION_DENIED] Please allow webcam access in browser site permissions and click Retry Camera.');
       } else {
-        setCameraStatus('unavailable');
-        setCameraErrorMsg(`Camera Unavailable: ${err?.message || 'No accessible webcam device found.'}`);
+        setCameraStatus('CAMERA_UNAVAILABLE');
+        setCameraErrorMsg(`[CAMERA_UNAVAILABLE] ${err?.message || 'No accessible webcam device found.'}`);
       }
     }
   };
 
   const stopCamera = () => {
+    if (readyCheckTimerRef.current) {
+      clearInterval(readyCheckTimerRef.current);
+      readyCheckTimerRef.current = null;
+    }
     if (videoRef.current && videoRef.current.srcObject) {
       videoRef.current.srcObject.getTracks().forEach((track) => track.stop());
       videoRef.current.srcObject = null;
@@ -142,34 +179,54 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
   const captureAndMark = async (isAuto = false) => {
     if (inFlightRef.current) return;
     const videoEl = videoRef.current;
-    const hasReadyVideo = Boolean(
-      cameraStatus === 'ready' &&
-      videoEl &&
-      videoEl.srcObject &&
-      videoEl.readyState >= 2 &&
-      videoEl.videoWidth > 0 &&
-      videoEl.videoHeight > 0
-    );
 
-    if (!hasReadyVideo) {
+    if (cameraStatus !== 'ready' || !videoEl || !videoEl.srcObject) {
       if (!isAuto) {
-        setError(cameraErrorMsg || 'Camera Unavailable: Webcam is not ready yet. Use Manual Worker Selection on the Attendance page if no camera is attached.');
+        setErrorState({
+          code: cameraStatus === 'CAMERA_PERMISSION_DENIED' ? 'CAMERA_PERMISSION_DENIED' : 'CAMERA_UNAVAILABLE',
+          message: cameraErrorMsg || 'Webcam is not active. Connect a camera or use Manual Worker Selection on the Attendance page.',
+        });
       }
       return;
     }
 
-    inFlightRef.current = true;
-    setLoading(true);
-    setError('');
+    if (videoEl.readyState < 2 || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) {
+      if (!isAuto) {
+        setErrorState({
+          code: 'FRAME_NOT_AVAILABLE',
+          message: 'Video stream is initializing; a valid frame is not available yet.',
+        });
+      }
+      return;
+    }
 
+    let base64Photo = '';
     try {
       const canvas = canvasRef.current || document.createElement('canvas');
       canvas.width = videoEl.videoWidth;
       canvas.height = videoEl.videoHeight;
       const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('2D canvas capture context unavailable.');
+      }
       ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-      const base64Photo = canvas.toDataURL('image/jpeg', 0.92);
+      base64Photo = canvas.toDataURL('image/jpeg', 0.92);
+      if (!base64Photo || !base64Photo.startsWith('data:image/') || base64Photo.length < 500) {
+        throw new Error('Captured webcam buffer was empty.');
+      }
+    } catch (capErr) {
+      setErrorState({
+        code: 'FRAME_NOT_AVAILABLE',
+        message: capErr.message || 'Unable to capture frame from webcam stream.',
+      });
+      return;
+    }
 
+    inFlightRef.current = true;
+    setLoading(true);
+    setErrorState(null);
+
+    try {
       const res = await api.post('/attendance/mark/', {
         photo_base64: base64Photo,
         type,
@@ -178,14 +235,17 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
 
       setResult(res.data);
       const st = res.data?.status;
-      if (st !== 'Unrecognized' && st !== 'NoFace' && st !== 'LivenessFailed') {
+      if (RECOGNITION_SUCCESS_STATUSES.has(st) || (res.data?.worker && !NON_FINAL_STATUSES.has(st))) {
         completedSessionRef.current = true;
         setAutoScan(false);
         if (onSuccess) onSuccess(res.data);
       }
     } catch (err) {
-      const msg = err.response?.data?.error || 'Face recognition API request failed. Please verify backend connectivity.';
-      setError(msg);
+      const errData = err.response?.data || {};
+      const errCode = errData.error_code || (err.response ? 'ATTENDANCE_RECORDING_FAILED' : 'RECOGNITION_FAILED');
+      const errMsg = errData.error || errData.message || 'Face recognition API request failed. Verify server connectivity.';
+      setErrorState({ code: errCode, message: errMsg });
+      setResult(null);
       if (isAuto) setAutoScan(false);
     } finally {
       inFlightRef.current = false;
@@ -200,7 +260,14 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
 
   if (!isOpen) return null;
 
-  const isRecognized = Boolean(result && !['Unrecognized', 'NoFace', 'LivenessFailed'].includes(result.status));
+  const isRecognized = Boolean(
+    result && (result.status === 'Recognized' || (result.worker && !NON_FINAL_STATUSES.has(result.status)))
+  );
+  const isNoFace = Boolean(result && result.status === 'NoFace');
+  const isUnknown = Boolean(result && result.status === 'Unrecognized');
+  const isPipelineFailure = Boolean(
+    result && ['LivenessFailed', 'AlignmentFailed', 'EmbeddingFailed', 'RecognitionFailed', 'FrameError'].includes(result.status)
+  );
 
   return (
     <div className="sv-modal-backdrop">
@@ -220,7 +287,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
             <h2 style={{ fontSize: '1.2rem', fontWeight: 800 }}>
               Automatic Face Attendance ({type === 'entry' ? 'Check-In' : 'Check-Out'})
             </h2>
-            <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)' }}>Live Webcam Face Detector & ArcFace Matcher</p>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)' }}>YuNet 5-Point Alignment + InsightFace ArcFace Matcher</p>
           </div>
         </div>
 
@@ -268,6 +335,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
             muted
             style={{ width: '100%', height: '100%', objectFit: 'cover', display: cameraStatus === 'ready' ? 'block' : 'none' }}
           />
+          <canvas ref={canvasRef} style={{ display: 'none' }} />
 
           {cameraStatus === 'ready' && (
             <>
@@ -275,7 +343,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
                 position: 'absolute',
                 width: '175px',
                 height: '195px',
-                border: result?.status === 'Unrecognized' ? '2px dashed var(--rose-primary)' : isRecognized ? '2px solid var(--emerald-primary)' : '2px dashed var(--cyan-primary)',
+                border: isUnknown ? '2px dashed var(--rose-primary)' : isRecognized ? '2px solid var(--emerald-primary)' : '2px dashed var(--cyan-primary)',
                 borderRadius: '16px',
                 pointerEvents: 'none'
               }} />
@@ -297,7 +365,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
             </div>
           )}
 
-          {(cameraStatus === 'unavailable' || cameraStatus === 'permission_denied') && (
+          {(cameraStatus === 'CAMERA_UNAVAILABLE' || cameraStatus === 'CAMERA_PERMISSION_DENIED') && (
             <div style={{ padding: '1.25rem', textAlign: 'center', color: 'var(--rose-primary)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
               <VideoOff size={32} />
               <p style={{ fontSize: '0.85rem', fontWeight: 600 }}>{cameraErrorMsg}</p>
@@ -341,24 +409,27 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
             <div style={{ fontSize: '0.82rem', width: '100%' }}>
               <p style={{ fontSize: '0.92rem', fontWeight: 800, color: 'var(--emerald-primary)' }}>{result.message}</p>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 10px', marginTop: '6px', color: 'var(--text-dark-secondary)' }}>
-                <div>Worker: <strong>{result.worker?.full_name}</strong> ({result.worker?.worker_id})</div>
-                <div>Employee No: <strong>{result.worker?.employee_number || result.worker?.worker_id}</strong></div>
-                <div>Confidence: <strong>{result.match_confidence}</strong></div>
+                <div>Face Detected: <strong>Yes</strong></div>
+                <div>Recognition Status: <strong>{result.status || 'Recognized'}</strong></div>
+                <div>Worker ID: <strong>{result.worker?.worker_id}</strong></div>
+                <div>Worker Name: <strong>{result.worker?.full_name}</strong></div>
+                <div>Similarity: <strong>{result.match_confidence}</strong></div>
+                <div>Method: <strong>{result.attendance?.attendance_mode || result.recognition_method || 'FACE_RECOGNITION'}</strong></div>
                 <div>Date: <strong>{result.attendance?.date}</strong></div>
+                <div>Shift Status: <strong>{result.attendance?.status}</strong></div>
                 <div>Entry: <strong>{result.attendance?.entry_time ? new Date(result.attendance.entry_time).toLocaleTimeString() : '--'}</strong></div>
                 <div>Exit: <strong>{result.attendance?.exit_time ? new Date(result.attendance.exit_time).toLocaleTimeString() : '--'}</strong></div>
-                <div>Status: <strong>{result.attendance?.status}</strong></div>
               </div>
             </div>
           </div>
         )}
 
-        {/* Genuine No Face Detected */}
-        {result && (result.status === 'NoFace' || result.status === 'LivenessFailed') && (
+        {/* Explicit FACE_NOT_DETECTED State */}
+        {isNoFace && (
           <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.35)', display: 'flex', alignItems: 'center', gap: '12px' }}>
             <AlertCircle color="var(--amber-primary)" size={24} style={{ flexShrink: 0 }} />
             <div>
-              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--amber-primary)' }}>{result.title || 'No Face Detected'}</p>
+              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--amber-primary)' }}>[FACE_NOT_DETECTED] {result.title || 'No Face Detected'}</p>
               <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '2px' }}>
                 {result.message} (Lighting: {result.quality_metrics?.lighting_status || 'Unknown'})
               </p>
@@ -366,24 +437,43 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
           </div>
         )}
 
-        {/* Unknown Person */}
-        {result && result.status === 'Unrecognized' && (
-          <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <ShieldAlert color="var(--rose-primary)" size={24} style={{ flexShrink: 0 }} />
+        {/* Explicit Alignment / Embedding / Quality Pipeline Failure (distinct from No Face Detected) */}
+        {isPipelineFailure && (
+          <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.35)', display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <AlertCircle color="var(--rose-primary)" size={24} style={{ flexShrink: 0 }} />
             <div>
-              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--rose-primary)' }}>Unknown Person</p>
+              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--rose-primary)' }}>
+                [{result.error_code || 'RECOGNITION_FAILED'}] {result.title || 'Recognition Pipeline Error'}
+              </p>
               <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '2px' }}>
-                {result.message} Similarity: {result.match_confidence}
+                Face Detected: {result.quality_metrics?.face_detected ? 'Yes' : 'No'} — {result.message}
               </p>
             </div>
           </div>
         )}
 
-        {/* Camera/API Error */}
-        {error && (
+        {/* Explicit UNKNOWN_WORKER State */}
+        {isUnknown && (
+          <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <ShieldAlert color="var(--rose-primary)" size={24} style={{ flexShrink: 0 }} />
+            <div>
+              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--rose-primary)' }}>[UNKNOWN_WORKER] Unknown Person</p>
+              <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '2px' }}>
+                Face Detected: {result.quality_metrics?.face_detected ? 'Yes' : 'No'} | Status: UNKNOWN | Similarity: {result.match_confidence}
+                {result.diagnostics?.reason ? ` — ${result.diagnostics.reason}` : ''}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Explicit Frame / Camera / API / DB Recording Error */}
+        {errorState && (
           <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
             <AlertCircle color="var(--rose-primary)" size={22} style={{ flexShrink: 0 }} />
-            <p style={{ fontSize: '0.84rem', color: 'var(--rose-primary)', fontWeight: 600 }}>{error}</p>
+            <div>
+              <p style={{ fontSize: '0.86rem', color: 'var(--rose-primary)', fontWeight: 800 }}>[{errorState.code}]</p>
+              <p style={{ fontSize: '0.82rem', color: 'var(--text-dark-secondary)', marginTop: '2px' }}>{errorState.message}</p>
+            </div>
           </div>
         )}
       </div>

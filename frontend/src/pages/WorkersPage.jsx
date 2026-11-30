@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   UserPlus,
   Search,
@@ -21,7 +21,13 @@ export default function WorkersPage() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [enrollWorker, setEnrollWorker] = useState(null);
   const [enrollPhotos, setEnrollPhotos] = useState([]);
+  const [enrollCaptures, setEnrollCaptures] = useState([]); // Array of { b64, label }
+  const [enrollError, setEnrollError] = useState('');
+  const [enrollCamActive, setEnrollCamActive] = useState(false);
+  const [enrollCamReady, setEnrollCamReady] = useState(false);
   const [enrollLoading, setEnrollLoading] = useState(false);
+  const enrollVideoRef = useRef(null);
+  const enrollCanvasRef = useRef(null);
   const [editWorkerData, setEditWorkerData] = useState(null);
   const [selectedWorker, setSelectedWorker] = useState(null);
   const [timelineData, setTimelineData] = useState(null);
@@ -85,6 +91,7 @@ export default function WorkersPage() {
       const res = await api.post('/workers/', payload);
 
       let faceMsg = '';
+      let faceFailed = false;
       if (photoFiles.length > 0) {
         const facePayload = new FormData();
         photoFiles.forEach((f) => facePayload.append('photos', f));
@@ -92,7 +99,9 @@ export default function WorkersPage() {
           const faceRes = await api.post(`/workers/${res.data.id}/register_face/`, facePayload);
           faceMsg = ` ${faceRes.data.message || 'Biometric template enrolled.'}`;
         } catch (faceErr) {
-          faceMsg = ` Worker saved, but face enrollment failed: ${faceErr.response?.data?.error || 'no clear face detected'}.`;
+          faceFailed = true;
+          const errCode = faceErr.response?.data?.error_code ? `[${faceErr.response.data.error_code}] ` : '';
+          faceMsg = ` Worker created, but face enrollment failed: ${errCode}${faceErr.response?.data?.error || 'Check photo quality and re-enroll.'}`;
         }
       }
 
@@ -108,27 +117,125 @@ export default function WorkersPage() {
         joining_date: new Date().toISOString().split('T')[0],
       });
       setPhotoFiles([]);
-      showNotification(`Worker ${res.data.full_name} created.${faceMsg}`, 'success');
+      showNotification(`Worker ${res.data.full_name} created.${faceMsg}`, faceFailed ? 'warning' : 'success');
     } catch (err) {
       const msg = err.response?.data ? JSON.stringify(err.response.data) : err.message;
       alert('Error saving worker: ' + msg);
     }
   };
 
+  const stopEnrollCamera = () => {
+    if (enrollVideoRef.current && enrollVideoRef.current.srcObject) {
+      enrollVideoRef.current.srcObject.getTracks().forEach((t) => t.stop());
+      enrollVideoRef.current.srcObject = null;
+    }
+    setEnrollCamActive(false);
+    setEnrollCamReady(false);
+  };
+
+  const startEnrollCamera = async () => {
+    setEnrollError('');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setEnrollError('[CAMERA_UNAVAILABLE] Browser does not expose webcam access in this context.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      setEnrollCamActive(true);
+      setTimeout(() => {
+        const vid = enrollVideoRef.current;
+        if (!vid) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        vid.srcObject = stream;
+        const markReady = () => {
+          if (vid.videoWidth > 0 && vid.videoHeight > 0) setEnrollCamReady(true);
+        };
+        vid.onloadedmetadata = async () => {
+          try { await vid.play(); } catch {}
+          markReady();
+        };
+        vid.onloadeddata = markReady;
+        vid.oncanplay = markReady;
+      }, 50);
+    } catch (err) {
+      const code = (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError')
+        ? 'CAMERA_PERMISSION_DENIED'
+        : 'CAMERA_UNAVAILABLE';
+      setEnrollError(`[${code}] ${err?.message || 'Unable to access webcam.'}`);
+    }
+  };
+
+  const captureEnrollFrame = () => {
+    const vid = enrollVideoRef.current;
+    if (!vid || !enrollCamReady || vid.videoWidth <= 0) {
+      setEnrollError('[FRAME_NOT_AVAILABLE] Webcam stream not ready for frame capture.');
+      return;
+    }
+    const canvas = enrollCanvasRef.current || document.createElement('canvas');
+    canvas.width = vid.videoWidth;
+    canvas.height = vid.videoHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+    const b64 = canvas.toDataURL('image/jpeg', 0.92);
+    if (!b64 || b64.length < 500) {
+      setEnrollError('[FRAME_NOT_AVAILABLE] Captured frame was empty.');
+      return;
+    }
+    setEnrollError('');
+    setEnrollCaptures((prev) => [...prev, { b64, label: `Webcam-${prev.length + 1}` }]);
+  };
+
+  const closeEnrollModal = () => {
+    stopEnrollCamera();
+    setEnrollWorker(null);
+    setEnrollPhotos([]);
+    setEnrollCaptures([]);
+    setEnrollError('');
+  };
+
   const handleMultiFaceEnroll = async (e) => {
     e.preventDefault();
-    if (!enrollWorker || enrollPhotos.length === 0) return;
+    if (!enrollWorker || (enrollPhotos.length === 0 && enrollCaptures.length === 0)) {
+      setEnrollError('Please upload at least one face photo or capture a live webcam frame.');
+      return;
+    }
     setEnrollLoading(true);
+    setEnrollError('');
     try {
-      const fd = new FormData();
-      enrollPhotos.forEach((f) => fd.append('photos', f));
-      const res = await api.post(`/workers/${enrollWorker.id}/register_face/`, fd);
-      setEnrollWorker(null);
-      setEnrollPhotos([]);
+      let res;
+      if (enrollPhotos.length > 0 && enrollCaptures.length === 0) {
+        const fd = new FormData();
+        enrollPhotos.forEach((f) => fd.append('photos', f));
+        res = await api.post(`/workers/${enrollWorker.id}/register_face/`, fd);
+      } else {
+        const fileBase64 = await Promise.all(
+          enrollPhotos.map(
+            (file) =>
+              new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve({ b64: reader.result, label: file.name || 'Upload' });
+                reader.onerror = reject;
+                reader.readAsDataURL(file);
+              })
+          )
+        );
+        const allSamples = [...enrollCaptures, ...fileBase64];
+        res = await api.post(`/workers/${enrollWorker.id}/register_face/`, {
+          photos_base64: allSamples.map((s) => s.b64),
+          angle_labels: allSamples.map((s) => s.label),
+        });
+      }
+      closeEnrollModal();
       fetchWorkers();
       showNotification(res.data.message, 'success');
     } catch (err) {
-      alert(err.response?.data?.error || 'Face enrollment failed.');
+      const errCode = err.response?.data?.error_code ? `[${err.response.data.error_code}] ` : '';
+      setEnrollError(`${errCode}${err.response?.data?.error || 'Face enrollment failed.'}`);
     } finally {
       setEnrollLoading(false);
     }
@@ -222,9 +329,9 @@ export default function WorkersPage() {
           display: 'flex',
           alignItems: 'center',
           gap: '10px',
-          background: actionMessage.type === 'success' ? 'rgba(16, 185, 129, 0.15)' : 'rgba(6, 182, 212, 0.15)',
-          border: actionMessage.type === 'success' ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(6, 182, 212, 0.3)',
-          color: actionMessage.type === 'success' ? 'var(--emerald-primary)' : 'var(--cyan-primary)',
+          background: actionMessage.type === 'success' ? 'rgba(16, 185, 129, 0.15)' : actionMessage.type === 'warning' ? 'rgba(245, 158, 11, 0.15)' : 'rgba(6, 182, 212, 0.15)',
+          border: actionMessage.type === 'success' ? '1px solid rgba(16, 185, 129, 0.3)' : actionMessage.type === 'warning' ? '1px solid rgba(245, 158, 11, 0.35)' : '1px solid rgba(6, 182, 212, 0.3)',
+          color: actionMessage.type === 'success' ? 'var(--emerald-primary)' : actionMessage.type === 'warning' ? 'var(--amber-primary)' : 'var(--cyan-primary)',
           fontSize: '0.85rem',
           fontWeight: 600
         }}>
@@ -384,23 +491,77 @@ export default function WorkersPage() {
         </div>
       )}
 
-      {/* Multi-Image Biometric Enrollment Modal */}
+      {/* Multi-Image Biometric Enrollment Modal (Webcam Capture + File Upload) */}
       {enrollWorker && (
         <div className="sv-modal-backdrop">
-          <div className="glass-panel sv-modal-card" style={{ maxWidth: '460px' }}>
-            <button onClick={() => setEnrollWorker(null)} style={{ position: 'absolute', right: '1.25rem', top: '1.25rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}>
+          <div className="glass-panel sv-modal-card" style={{ maxWidth: '520px' }}>
+            <button onClick={closeEnrollModal} style={{ position: 'absolute', right: '1.25rem', top: '1.25rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}>
               <X size={20} />
             </button>
-            <h2 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '0.5rem' }}>Enroll Biometric Faces</h2>
-            <p style={{ fontSize: '0.85rem', color: 'var(--text-dark-secondary)', marginBottom: '1rem' }}>
-              Worker: <strong>{enrollWorker.full_name}</strong> ({enrollWorker.worker_id}). Upload multiple clear facial angles; raw photos are discarded after embedding normalization.
+            <h2 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '0.4rem' }}>Enroll ArcFace Biometrics</h2>
+            <p style={{ fontSize: '0.84rem', color: 'var(--text-dark-secondary)', marginBottom: '0.9rem' }}>
+              Worker: <strong>{enrollWorker.full_name}</strong> ({enrollWorker.worker_id}). Capture via live webcam or upload clear facial photos to generate a 512-d ArcFace template.
             </p>
-            <form onSubmit={handleMultiFaceEnroll} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              <input type="file" multiple accept="image/*" onChange={(e) => setEnrollPhotos(Array.from(e.target.files || []))} className="input-field" required />
+
+            {/* Live Webcam Capture Controls */}
+            <div style={{ marginBottom: '0.9rem', padding: '0.75rem', borderRadius: '12px', background: 'rgba(15, 23, 42, 0.55)', border: '1px solid var(--border-dark)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: enrollCamActive ? '0.6rem' : 0 }}>
+                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--cyan-primary)' }}>Live Webcam Enrollment</span>
+                {!enrollCamActive ? (
+                  <button type="button" onClick={startEnrollCamera} className="btn-secondary" style={{ fontSize: '0.76rem', padding: '5px 10px', minHeight: '30px' }}>
+                    <Camera size={14} /> Open Camera
+                  </button>
+                ) : (
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button type="button" onClick={captureEnrollFrame} disabled={!enrollCamReady} className="btn-primary" style={{ fontSize: '0.76rem', padding: '5px 10px', minHeight: '30px' }}>
+                      Capture Frame
+                    </button>
+                    <button type="button" onClick={stopEnrollCamera} className="btn-secondary" style={{ fontSize: '0.76rem', padding: '5px 10px', minHeight: '30px' }}>
+                      Stop
+                    </button>
+                  </div>
+                )}
+              </div>
+              {enrollCamActive && (
+                <div style={{ position: 'relative', width: '100%', height: '200px', borderRadius: '10px', overflow: 'hidden', background: '#050811' }}>
+                  <video ref={enrollVideoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  <canvas ref={enrollCanvasRef} style={{ display: 'none' }} />
+                </div>
+              )}
+              {enrollCaptures.length > 0 && (
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '0.6rem' }}>
+                  {enrollCaptures.map((cap, idx) => (
+                    <div key={idx} style={{ position: 'relative', width: '58px', height: '58px', borderRadius: '8px', overflow: 'hidden', border: '1px solid var(--cyan-primary)' }}>
+                      <img src={cap.b64} alt={cap.label} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                      <button
+                        type="button"
+                        onClick={() => setEnrollCaptures((prev) => prev.filter((_, i) => i !== idx))}
+                        style={{ position: 'absolute', top: '2px', right: '2px', background: 'rgba(0,0,0,0.75)', border: 'none', color: '#fff', borderRadius: '50%', width: '16px', height: '16px', fontSize: '10px', cursor: 'pointer' }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <form onSubmit={handleMultiFaceEnroll} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              <div>
+                <label style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Or Upload Facial Photos (JPG / PNG)</label>
+                <input type="file" multiple accept="image/*" onChange={(e) => setEnrollPhotos(Array.from(e.target.files || []))} className="input-field" style={{ marginTop: '4px' }} />
+              </div>
+
+              {enrollError && (
+                <div style={{ padding: '0.65rem 0.85rem', borderRadius: '10px', background: 'rgba(244, 63, 94, 0.14)', border: '1px solid rgba(244, 63, 94, 0.35)', color: 'var(--rose-primary)', fontSize: '0.8rem', fontWeight: 600 }}>
+                  {enrollError}
+                </div>
+              )}
+
               <div style={{ display: 'flex', gap: '0.75rem' }}>
-                <button type="button" onClick={() => setEnrollWorker(null)} className="btn-secondary" style={{ flex: 1 }}>Cancel</button>
+                <button type="button" onClick={closeEnrollModal} className="btn-secondary" style={{ flex: 1 }}>Cancel</button>
                 <button type="submit" className="btn-primary" style={{ flex: 1 }} disabled={enrollLoading}>
-                  {enrollLoading ? 'Extracting Embeddings...' : 'Enroll Faces'}
+                  {enrollLoading ? 'Extracting ArcFace 512-d...' : `Enroll (${enrollCaptures.length + enrollPhotos.length})`}
                 </button>
               </div>
             </form>

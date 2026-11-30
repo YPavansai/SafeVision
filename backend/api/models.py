@@ -115,8 +115,9 @@ class Attendance(models.Model):
         ('Completed', 'Shift Completed'),
     ]
     MODE_CHOICES = [
-        ('Automatic', 'Automatic (Face Recognition)'),
+        ('FACE_RECOGNITION', 'Face Recognition (Automatic)'),
         ('Manual', 'Manual (Admin Selection)'),
+        ('Automatic', 'Automatic (Legacy)'),
     ]
 
     worker = models.ForeignKey(Worker, on_delete=models.CASCADE, related_name='attendances')
@@ -126,7 +127,7 @@ class Attendance(models.Model):
     entry_time = models.DateTimeField(null=True, blank=True)
     exit_time = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='Present', db_index=True)
-    attendance_mode = models.CharField(max_length=20, choices=MODE_CHOICES, default='Automatic', db_index=True)
+    attendance_mode = models.CharField(max_length=20, choices=MODE_CHOICES, default='FACE_RECOGNITION', db_index=True)
     marked_by = models.CharField(max_length=100, blank=True, default='')
     total_hours = models.FloatField(default=0.0)
     entry_camera = models.ForeignKey(Camera, on_delete=models.SET_NULL, null=True, blank=True, related_name='entry_attendances')
@@ -283,7 +284,7 @@ class AISystemConfig(models.Model):
     processing_fps = models.IntegerField(default=10)
     confidence_threshold = models.FloatField(default=0.50)
     frame_skip = models.IntegerField(default=2)
-    face_recognition_threshold = models.FloatField(default=76.0)
+    face_recognition_threshold = models.FloatField(default=55.0)
     violation_cooldown_seconds = models.IntegerField(default=60)
     attendance_cooldown_seconds = models.IntegerField(default=60)
     updated_at = models.DateTimeField(auto_now=True)

@@ -46,7 +46,8 @@ class MediaProcessor:
 
     def get_system_status(self):
         yolo_online = self.detector.yolo is not None
-        arcface_online = bool(getattr(self.face_recognizer, 'face_cascades', None))
+        face_status = self.face_recognizer.get_model_status() if hasattr(self.face_recognizer, 'get_model_status') else {}
+        arcface_online = bool(face_status.get('detector_loaded') and face_status.get('arcface_loaded'))
         bytetrack_online = self.tracker is not None
         opencv_online = hasattr(cv2, '__version__')
 
@@ -56,6 +57,7 @@ class MediaProcessor:
             'bytetrack': 'ONLINE' if bytetrack_online else 'OFFLINE',
             'opencv': 'ONLINE' if opencv_online else 'OFFLINE',
             'database': 'ONLINE',
+            'face_model': face_status,
             'model_info': {
                 'model_name': self.detector.model_name,
                 'device': self.detector.device,

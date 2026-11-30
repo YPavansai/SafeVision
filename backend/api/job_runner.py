@@ -53,10 +53,12 @@ def run_image_analysis_job(job_pk, processor):
             'detections': res.get('detections', []),
             'violations': res.get('violations', []),
             'workers_analysis': res.get('workers_analysis', []),
+            'summary': res.get('summary', {}),
             'safety_score': res.get('safety_score', 100),
             'output_url': res.get('output_url'),
             'total_objects': res.get('total_objects', 0),
             'model_capabilities': res.get('model_capabilities', {}),
+            'model_info': res.get('model_info', {}),
             'processing_time_ms': duration_ms,
         }
 

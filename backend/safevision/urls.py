@@ -55,14 +55,32 @@ def token_logout_view(request):
 
 
 def health_check(request):
-    """Lightweight healthcheck endpoint for Render & load balancers."""
+    """Lightweight healthcheck endpoint for Render, load balancers & monitoring."""
     db_ok = True
     try:
         connection.ensure_connection()
     except Exception:
         db_ok = False
+
+    ai_ready = False
+    worker_status = {'mode': 'unknown', 'status': 'UNKNOWN'}
+    try:
+        from api.views import processor
+        from api.job_runner import get_worker_backend_status
+        sys_st = processor.get_system_status()
+        ai_ready = (sys_st.get('yolov8') == 'ONLINE' and sys_st.get('arcface') == 'ONLINE')
+        worker_status = get_worker_backend_status()
+    except Exception:
+        ai_ready = False
+
     code = 200 if db_ok else 503
-    return JsonResponse({'status': 'ok' if db_ok else 'degraded', 'service': 'SafeVision API', 'database': db_ok}, status=code)
+    return JsonResponse({
+        'status': 'ok' if db_ok else 'degraded',
+        'service': 'SafeVision API',
+        'database': db_ok,
+        'ai_ready': ai_ready,
+        'background_worker': worker_status,
+    }, status=code)
 
 
 def root_handler(request, path=''):

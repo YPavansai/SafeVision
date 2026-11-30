@@ -550,25 +550,36 @@ class PPEComplianceAndImageAnalysisTestCase(TestCase):
 
 
 class RobustFaceDetectionEdgeCasesTestCase(TestCase):
-    """Covers Issue 2: Multi-scale, tilted, low-light, and multi-face robustness."""
+    """Covers YuNet 5-point face detection across low-light, tilted, and multi-face real photographic frames."""
 
     def test_tilted_low_light_and_multi_face_detection(self):
         rec = ArcFaceRecognizer()
-        face = _make_synthetic_face(seed_shift=1, brightness_offset=-65)
-        # Rotate +12 degrees onto larger canvas to exercise gamma + tilt fallback
-        canvas = np.full((320, 320, 3), 55, dtype=np.uint8)
-        canvas[50:270, 50:270] = face
-        rot = cv2.getRotationMatrix2D((160, 160), 12.0, 1.0)
-        tilted = cv2.warpAffine(canvas, rot, (320, 320))
-        boxes_tilted = rec._detect_faces_robust(tilted)
-        self.assertGreaterEqual(len(boxes_tilted), 1)
+        status = rec.get_model_status()
+        self.assertTrue(status['detector_loaded'])
+        self.assertTrue(status['arcface_loaded'])
+        self.assertEqual(status['embedding_dim'], 512)
 
-        # Multi-face image
-        dual = np.full((280, 520, 3), 160, dtype=np.uint8)
-        dual[30:250, 20:240] = _make_synthetic_face(seed_shift=0)
-        dual[30:250, 280:500] = _make_synthetic_face(seed_shift=2)
-        boxes_dual = rec._detect_faces_robust(dual)
-        self.assertGreaterEqual(len(boxes_dual), 2)
+        p1 = cv2.imread('media/worker_photos/WhatsApp_Image_2025-07-11_at_21.29.52_17af1a63.jpg')
+        p2 = cv2.imread('media/worker_photos/WhatsApp_Image_2026-11-03_at_9.50.30_AM.jpeg')
+        if p1 is None or p2 is None:
+            self.skipTest('Real worker test photos not present in media/worker_photos/')
+
+        # Dim + 15-degree tilted crop from real portrait
+        crop2 = cv2.resize(p2[150:1100, 150:1100], (480, 480))
+        dark = cv2.convertScaleAbs(crop2, alpha=0.45, beta=-35)
+        rot = cv2.getRotationMatrix2D((240, 240), 15.0, 1.0)
+        tilted_dark = cv2.warpAffine(dark, rot, (480, 480))
+        det_tilted = rec.analyze_face_for_recognition(tilted_dark, allow_fallback=False)
+        self.assertTrue(det_tilted['ok'])
+        self.assertTrue(det_tilted['is_aligned'])
+        self.assertEqual(len(det_tilted['embedding']), 512)
+
+        # Dual distinct real human faces side-by-side
+        f1_crop = cv2.resize(p1[550:1150, 150:750], (320, 320))
+        f2_crop = cv2.resize(crop2, (320, 320))
+        dual = np.hstack([f1_crop, f2_crop])
+        extracted = rec.extract_all_faces(dual)
+        self.assertGreaterEqual(len(extracted), 2)
 
 
 class LiveMonitoringViolationGroupingTestCase(TestCase):
@@ -816,3 +827,328 @@ class ManualAttendanceSelectionTestCase(TestCase):
         )
         self.assertEqual(res_rep.status_code, 200)
         self.assertTrue(res_rep.json()['download_url'].endswith('.csv'))
+
+
+class EndToEndArcFaceRecognitionWorkflowTestCase(TestCase):
+    """
+    Tests complete pipeline:
+    Enrollment -> 512-d ArcFace storage/retrieval -> Webcam-simulated recognition ->
+    Check-in / Check-out (FACE_RECOGNITION) -> Duplicate block -> Unknown rejection ->
+    Distinct multi-worker separation -> Granular error codes -> Manual fallback.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.admin = User.objects.create_superuser('admin_arcface', 'arc@test.com', 'SafePass123!')
+        self.client = Client()
+        token = str(RefreshToken.for_user(self.admin).access_token)
+        self.auth = {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+
+        self.entry_cam = Camera.objects.create(
+            camera_id='CAM-ENT-1', camera_name='Gate A Entry', site_id='Site 1',
+            building='A', floor='G', zone='Gate A', purpose='entry', status='Active',
+        )
+        self.exit_cam = Camera.objects.create(
+            camera_id='CAM-EXT-1', camera_name='Gate A Exit', site_id='Site 1',
+            building='A', floor='G', zone='Gate A', purpose='exit', status='Active',
+        )
+        self.worker_a = Worker.objects.create(
+            worker_id='W-ARC-01', full_name='Akshay Test', phone_number='9876543210',
+            joining_date=date.today(), department='Civil', role='Laborer', is_active=True,
+        )
+        self.worker_b = Worker.objects.create(
+            worker_id='W-ARC-02', full_name='Aman Test', phone_number='9876543211',
+            joining_date=date.today(), department='Electrical', role='Electrician', is_active=True,
+        )
+
+    def tearDown(self):
+        cache.clear()
+
+    @staticmethod
+    def _to_data_uri(img):
+        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        assert ok
+        return 'data:image/jpeg;base64,' + base64.b64encode(buf.tobytes()).decode('utf-8')
+
+    def test_full_biometric_enrollment_recognition_attendance_and_error_states(self):
+        p1_path = 'media/worker_photos/WhatsApp_Image_2025-07-11_at_21.29.52_17af1a63.jpg'
+        p2_path = 'media/worker_photos/WhatsApp_Image_2026-11-03_at_9.50.30_AM.jpeg'
+        if not (os.path.exists(p1_path) and os.path.exists(p2_path)):
+            self.skipTest('Real worker test photos not present in media/worker_photos/')
+
+        p1 = cv2.imread(p1_path)
+        p2 = cv2.imread(p2_path)
+
+        # 1. Enroll Worker B (Aman) via base64 webcam payload (first only enroll Worker B so Worker A acts as Unknown!)
+        enroll_b = self.client.post(
+            f'/api/workers/{self.worker_b.pk}/register_face/',
+            json.dumps({'photos_base64': [self._to_data_uri(p2)], 'angle_labels': ['Webcam-Front']}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(enroll_b.status_code, 200)
+        self.assertEqual(enroll_b.json()['embedding_dim'], 512)
+        self.worker_b.refresh_from_db()
+        self.assertTrue(self.worker_b.face_enrolled)
+        self.assertEqual(len(self.worker_b.face_encoding), 512)
+
+        # 2. Prevent accidental duplicate enrollment onto another Worker ID using same face
+        dup_worker = Worker.objects.create(
+            worker_id='W-ARC-99', full_name='Duplicate Candidate', phone_number='9876543299',
+            joining_date=date.today(), department='Civil', role='Laborer', is_active=True,
+        )
+        dup_res = self.client.post(
+            f'/api/workers/{dup_worker.pk}/register_face/',
+            json.dumps({'photos_base64': [self._to_data_uri(p2)]}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(dup_res.status_code, 409)
+        self.assertEqual(dup_res.json().get('error_code'), 'DUPLICATE_BIOMETRIC_CONFLICT')
+
+        # 3. Unknown person (p1 before p1 is enrolled) -> must NEVER match Worker B!
+        unk_res = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'photo_base64': self._to_data_uri(p1), 'type': 'entry', 'camera_id': 'CAM-ENT-1'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(unk_res.status_code, 200)
+        self.assertEqual(unk_res.json().get('status'), 'Unrecognized')
+        self.assertEqual(unk_res.json().get('error_code'), 'UNKNOWN_WORKER')
+
+        # 4. Now enroll Worker A (Akshay) with real photo
+        with open(p1_path, 'rb') as f:
+            raw_p1 = f.read()
+        enroll_a = self.client.post(
+            f'/api/workers/{self.worker_a.pk}/register_face/',
+            {'photos': [SimpleUploadedFile('akshay.jpg', raw_p1, content_type='image/jpeg')]},
+            **self.auth,
+        )
+        self.assertEqual(enroll_a.status_code, 200)
+        self.worker_a.refresh_from_db()
+        self.assertEqual(len(self.worker_a.face_encoding), 512)
+
+        # 5. Simulate varied webcam capture for BOTH workers -> each recognized separately with FACE_RECOGNITION!
+        p2_webcam = cv2.convertScaleAbs(cv2.resize(p2[150:1100, 150:1100], (480, 480)), alpha=1.1, beta=10)
+        p1_webcam = cv2.convertScaleAbs(cv2.resize(p1[550:1150, 150:750], (480, 480)), alpha=0.85, beta=-15)
+
+        rec_b_in = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'photo_base64': self._to_data_uri(p2_webcam), 'type': 'entry', 'camera_id': 'CAM-ENT-1'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(rec_b_in.status_code, 200)
+        self.assertEqual(rec_b_in.json().get('status'), 'Recognized')
+        self.assertEqual(rec_b_in.json()['worker']['worker_id'], 'W-ARC-02')
+        self.assertEqual(rec_b_in.json()['attendance']['attendance_mode'], 'FACE_RECOGNITION')
+
+        rec_a_in = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'photo_base64': self._to_data_uri(p1_webcam), 'type': 'entry', 'camera_id': 'CAM-ENT-1'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(rec_a_in.status_code, 200)
+        self.assertEqual(rec_a_in.json().get('status'), 'Recognized')
+        self.assertEqual(rec_a_in.json()['worker']['worker_id'], 'W-ARC-01')
+        self.assertEqual(rec_a_in.json()['attendance']['attendance_mode'], 'FACE_RECOGNITION')
+
+        # 6. Duplicate automatic check-in for Worker B prevented cleanly
+        dup_in = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'photo_base64': self._to_data_uri(p2_webcam), 'type': 'entry', 'camera_id': 'CAM-ENT-1'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(dup_in.status_code, 200)
+        self.assertTrue(dup_in.json().get('already_checked_in'))
+
+        # 7. Automatic check-out for Worker B on exit camera
+        rec_b_out = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'photo_base64': self._to_data_uri(p2_webcam), 'type': 'exit', 'camera_id': 'CAM-EXT-1'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(rec_b_out.status_code, 200)
+        self.assertEqual(rec_b_out.json()['attendance']['status'], 'Completed')
+        self.assertEqual(rec_b_out.json()['attendance']['attendance_mode'], 'FACE_RECOGNITION')
+
+        # 8. Separate explicit error codes: FRAME_NOT_AVAILABLE vs FACE_NOT_DETECTED
+        err_missing_frame = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'type': 'entry'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(err_missing_frame.status_code, 400)
+        self.assertEqual(err_missing_frame.json().get('error_code'), 'FRAME_NOT_AVAILABLE')
+
+        err_bad_b64 = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'photo_base64': 'data:image/jpeg;base64,NOTVALID', 'type': 'entry'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(err_bad_b64.status_code, 400)
+        self.assertEqual(err_bad_b64.json().get('error_code'), 'FRAME_NOT_AVAILABLE')
+
+        blank = np.full((240, 320, 3), 128, dtype=np.uint8)
+        err_no_face = self.client.post(
+            '/api/attendance/mark/',
+            json.dumps({'photo_base64': self._to_data_uri(blank), 'type': 'entry'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(err_no_face.status_code, 200)
+        self.assertEqual(err_no_face.json().get('error_code'), 'FACE_NOT_DETECTED')
+
+        # 9. Manual check-out of Worker A works independently of camera
+        man_out_a = self.client.post(
+            '/api/attendance/manual/',
+            json.dumps({'worker_pk': self.worker_a.pk, 'type': 'exit'}),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(man_out_a.status_code, 200)
+        self.assertEqual(man_out_a.json()['attendance_mode'], 'Manual')
+        self.assertEqual(man_out_a.json()['attendance']['status'], 'Completed')
+
+
+class SecurityHardeningAndFaultRecoveryTestCase(TestCase):
+    """Covers brute-force throttling, expired tokens, DB interruption, AI init failure, large uploads, and job retry."""
+
+    def setUp(self):
+        cache.clear()
+        self.admin = User.objects.create_superuser('admin_sec', 'sec@test.com', 'SafePass123!')
+        self.client = Client()
+        token = str(RefreshToken.for_user(self.admin).access_token)
+        self.auth = {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_expired_jwt_rejected_and_brute_force_login_throttled(self):
+        # 1. Expired access token rejected with 401
+        tok = RefreshToken.for_user(self.admin).access_token
+        tok.set_exp(lifetime=timezone.timedelta(seconds=-10))
+        res_exp = self.client.get('/api/workers/', HTTP_AUTHORIZATION=f'Bearer {str(tok)}')
+        self.assertEqual(res_exp.status_code, 401)
+
+        # 2. Brute-force login (>10 attempts/min) returns 429 Too Many Requests
+        statuses = []
+        for idx in range(12):
+            r = self.client.post(
+                '/api/auth/token/',
+                json.dumps({'username': 'admin_sec', 'password': f'wrong_{idx}'}),
+                content_type='application/json',
+            )
+            statuses.append(r.status_code)
+        self.assertIn(429, statuses)
+
+    def test_large_valid_image_and_oversized_upload_blocked(self):
+        # Valid high-resolution 1920x1080 JPEG within 15MB limit
+        large_img = np.full((1080, 1920, 3), 140, dtype=np.uint8)
+        ok, buf = cv2.imencode('.jpg', large_img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        self.assertTrue(ok)
+        upload = SimpleUploadedFile('site_hd.jpg', buf.tobytes(), content_type='image/jpeg')
+        res = self.client.post('/api/analysis/image/', {'image': upload}, **self.auth)
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()['output_image_base64'].startswith('data:image/jpeg;base64,'))
+
+        # Reject >15MB payload before loading into PIL/OpenCV
+        oversized = SimpleUploadedFile('huge.jpg', b'A' * (15 * 1024 * 1024 + 512), content_type='image/jpeg')
+        res_big = self.client.post('/api/analysis/image/', {'image': oversized}, **self.auth)
+        self.assertEqual(res_big.status_code, 400)
+
+    def test_db_interruption_and_yolo_failure_handled_gracefully(self):
+        # 1. DB outage on /api/health/ returns 503 degraded without exposing secrets/tracebacks
+        with patch('django.db.connection.ensure_connection', side_effect=RuntimeError('DB unreachable')):
+            res_health = self.client.get('/api/health/')
+            self.assertEqual(res_health.status_code, 503)
+            self.assertEqual(res_health.json()['status'], 'degraded')
+            self.assertFalse(res_health.json()['database'])
+
+        # 2. YOLO missing/init failure during /api/analysis/image/ returns clean 500 JSON
+        with patch('api.views.processor.process_image', side_effect=RuntimeError('YOLOv8 weights missing')):
+            res_ai_fail = self.client.post(
+                '/api/analysis/image/',
+                json.dumps({'image_name': 'real_construction_worker.jpg'}),
+                content_type='application/json',
+                **self.auth,
+            )
+            self.assertEqual(res_ai_fail.status_code, 500)
+            self.assertIn('error', res_ai_fail.json())
+
+
+class ConcurrentMultiAdminStressTestCase(TransactionTestCase):
+    """Covers 5 concurrent admins, 10 concurrent API/AI requests, and async job retry under committed MySQL txns."""
+
+    def setUp(self):
+        cache.clear()
+        self.admins = []
+        self.tokens = []
+        for idx in range(10):
+            u = User.objects.create_superuser(f'stress_admin_{idx}', f's{idx}@test.com', 'SafePass123!')
+            self.admins.append(u)
+            self.tokens.append(f'Bearer {str(RefreshToken.for_user(u).access_token)}')
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_failed_analysis_job_retry_and_summary_parity(self):
+        auth = {'HTTP_AUTHORIZATION': self.tokens[0]}
+        job = AnalysisJob.objects.create(
+            job_type='image',
+            status='Failed',
+            source_name='real_construction_worker.jpg',
+            file_hash='retry-hash-test',
+            input_path=os.path.join('media', 'images', 'real_construction_worker.jpg'),
+            error_message='Transient worker timeout',
+            created_by=self.admins[0],
+        )
+        res_retry = Client().post(f'/api/analysis/jobs/{job.job_id}/retry/', **auth)
+        self.assertEqual(res_retry.status_code, 202)
+        self.assertEqual(res_retry.json()['retry_count'], 1)
+
+        final_data = None
+        for _ in range(40):
+            poll = Client().get(f'/api/analysis/jobs/{job.job_id}/', **auth)
+            self.assertEqual(poll.status_code, 200)
+            final_data = poll.json()
+            if final_data['status'] in ('Completed', 'Failed'):
+                break
+            time.sleep(0.15)
+        self.assertEqual(final_data['status'], 'Completed')
+        self.assertIn('summary', final_data['result'])
+        self.assertIn('model_info', final_data['result'])
+
+    def test_ten_concurrent_admins_mixed_apis_and_simultaneous_ai_uploads(self):
+        img = np.full((360, 480, 3), 150, dtype=np.uint8)
+        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        self.assertTrue(ok)
+        jpg_bytes = buf.tobytes()
+
+        # 5 concurrent admins reading dashboard/workers + 5 concurrent admins uploading images for AI analysis
+        def _admin_read(tok):
+            c = Client()
+            r1 = c.get('/api/dashboard/stats/', HTTP_AUTHORIZATION=tok)
+            r2 = c.get('/api/workers/', HTTP_AUTHORIZATION=tok)
+            return (r1.status_code, r2.status_code)
+
+        def _admin_upload_ai(idx, tok):
+            c = Client()
+            f = SimpleUploadedFile(f'stress_{idx}.jpg', jpg_bytes, content_type='image/jpeg')
+            r = c.post('/api/analysis/image/', {'image': f}, HTTP_AUTHORIZATION=tok)
+            return r.status_code
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            read_futs = [pool.submit(_admin_read, self.tokens[i]) for i in range(5)]
+            ai_futs = [pool.submit(_admin_upload_ai, i, self.tokens[i]) for i in range(5, 10)]
+            read_results = [f.result(timeout=30) for f in read_futs]
+            ai_results = [f.result(timeout=60) for f in ai_futs]
+
+        self.assertTrue(all(r == (200, 200) for r in read_results), f"Read failure: {read_results}")
+        self.assertTrue(all(code == 200 for code in ai_results), f"AI upload failure: {ai_results}")

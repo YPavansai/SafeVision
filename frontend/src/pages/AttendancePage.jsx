@@ -340,7 +340,7 @@ export default function AttendancePage() {
                     </td>
                     <td style={{ padding: '12px', fontSize: '0.78rem' }}>
                       <span className={`badge ${att.attendance_mode === 'Manual' ? 'badge-amber' : 'badge-cyan'}`}>
-                        {att.attendance_mode || 'Automatic'}
+                        {att.attendance_mode === 'Automatic' || !att.attendance_mode ? 'FACE_RECOGNITION' : att.attendance_mode}
                       </span>
                       {att.marked_by && <div style={{ fontSize: '0.7rem', color: 'var(--text-dark-muted)', marginTop: '2px' }}>by {att.marked_by}</div>}
                     </td>

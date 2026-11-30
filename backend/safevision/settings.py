@@ -59,7 +59,7 @@ CSRF_TRUSTED_ORIGINS = [
     origin.strip()
     for origin in os.environ.get(
         'CSRF_TRUSTED_ORIGINS',
-        f'{_default_frontend_origins},https://*.onrender.com,https://*.vercel.app'
+        f'{_default_frontend_origins},https://*.onrender.com'
     ).split(',')
     if origin.strip()
 ]
@@ -293,7 +293,9 @@ _cors_origins = [
 ]
 CORS_ALLOWED_ORIGINS = _cors_origins
 CORS_ALLOWED_ORIGIN_REGEXES = [
-    r'^https://.*\.vercel\.app$',
+    rx.strip()
+    for rx in os.environ.get('CORS_ALLOWED_ORIGIN_REGEXES', '').split(',')
+    if rx.strip()
 ]
 CORS_ALLOW_ALL_ORIGINS = os.environ.get('CORS_ALLOW_ALL_ORIGINS', 'False').lower() in ('true', '1', 'yes')
 CORS_ALLOW_CREDENTIALS = True
@@ -393,6 +395,11 @@ LOGGING = {
             'propagate': False,
         },
         'safevision.ai': {
+            'handlers': ['console', 'file'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+        'safevision.face': {
             'handlers': ['console', 'file'],
             'level': 'INFO',
             'propagate': False,
