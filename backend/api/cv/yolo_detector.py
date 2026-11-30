@@ -1,4 +1,6 @@
+import ast
 import cv2
+import importlib.util
 import logging
 import numpy as np
 import os
@@ -9,9 +11,32 @@ logger = logging.getLogger('safevision.ai')
 
 _MODEL_LOAD_LOCK = threading.Lock()
 _SHARED_MODELS = {}
-_MAX_CONCURRENT = max(1, int(os.environ.get('AI_MAX_CONCURRENT_INFERENCE', 2)))
+_DEFAULT_CONCURRENT = 1 if os.environ.get('RENDER') else 2
+_MAX_CONCURRENT = max(1, int(os.environ.get('AI_MAX_CONCURRENT_INFERENCE', _DEFAULT_CONCURRENT)))
 _INFERENCE_TIMEOUT = max(5, int(os.environ.get('AI_INFERENCE_TIMEOUT', 30)))
 _INFERENCE_SEMAPHORE = threading.BoundedSemaphore(value=_MAX_CONCURRENT)
+
+_DEFAULT_PPE_CLASSES = {
+    0: 'Boots',
+    1: 'Ear-Protection',
+    2: 'Glass',
+    3: 'Glove',
+    4: 'Hard_hat',
+    5: 'Mask',
+    6: 'No-Boots',
+    7: 'No-Ear-Protection',
+    8: 'No-Glass',
+    9: 'No-Glove',
+    10: 'No-Helmet',
+    11: 'No-Mask',
+    12: 'No-Vest',
+    13: 'Worker',
+    14: 'Vest',
+    15: 'Circular_Saw',
+    16: 'Fire_Extinguisher',
+    17: 'Fire_prevention_Net',
+    18: 'Welding_Equipment',
+}
 
 
 class SafetyYOLOv8Detector:
@@ -51,7 +76,9 @@ class SafetyYOLOv8Detector:
             if env_model:
                 model_name = env_model
             else:
-                for candidate in ('ppe_yolov8.pt', 'best.pt', 'yolov8n.pt'):
+                has_ort = importlib.util.find_spec('onnxruntime') is not None
+                candidates = ('ppe_yolov8.onnx', 'ppe_yolov8.pt', 'best.pt', 'yolov8n.pt') if has_ort else ('ppe_yolov8.pt', 'best.pt', 'yolov8n.pt')
+                for candidate in candidates:
                     cand_path = os.path.join(base_dir, candidate)
                     if os.path.exists(cand_path):
                         model_name = cand_path
@@ -67,6 +94,9 @@ class SafetyYOLOv8Detector:
 
         self.model_name = os.path.basename(self.model_path)
         self.yolo = None
+        self.runtime = 'onnxruntime' if self.model_path.lower().endswith('.onnx') else 'pytorch'
+        self._onnx_input_name = 'images'
+        self._onnx_input_hw = (640, 640)
         self.device = 'cpu'
         self.model_classes = {}
         self.class_map = {}
@@ -93,10 +123,67 @@ class SafetyYOLOv8Detector:
             if self.model_path in _SHARED_MODELS:
                 cached = _SHARED_MODELS[self.model_path]
                 self.yolo = cached['yolo']
+                self.runtime = cached['runtime']
                 self.device = cached['device']
+                self._onnx_input_name = cached.get('onnx_input_name', 'images')
+                self._onnx_input_hw = cached.get('onnx_input_hw', (640, 640))
                 self.model_classes = dict(cached['classes'])
                 self._verify_class_capabilities()
                 return
+
+            if self.model_path.lower().endswith('.onnx'):
+                try:
+                    import onnxruntime as ort
+                    sess_opts = ort.SessionOptions()
+                    sess_opts.intra_op_num_threads = max(1, int(os.environ.get('TORCH_NUM_THREADS', 2)))
+                    sess_opts.inter_op_num_threads = 1
+                    sess = ort.InferenceSession(
+                        self.model_path,
+                        sess_options=sess_opts,
+                        providers=['CPUExecutionProvider'],
+                    )
+                    inp = sess.get_inputs()[0]
+                    input_name = inp.name
+                    ishape = inp.shape
+                    in_h = int(ishape[2]) if len(ishape) >= 4 and isinstance(ishape[2], int) else self.imgsz
+                    in_w = int(ishape[3]) if len(ishape) >= 4 and isinstance(ishape[3], int) else self.imgsz
+
+                    meta = sess.get_modelmeta().custom_metadata_map or {}
+                    classes = dict(_DEFAULT_PPE_CLASSES)
+                    if 'names' in meta:
+                        parsed = ast.literal_eval(meta['names'])
+                        if isinstance(parsed, dict) and parsed:
+                            classes = {int(k): str(v) for k, v in parsed.items()}
+
+                    _SHARED_MODELS[self.model_path] = {
+                        'yolo': sess,
+                        'runtime': 'onnxruntime',
+                        'device': 'cpu',
+                        'onnx_input_name': input_name,
+                        'onnx_input_hw': (in_h, in_w),
+                        'classes': classes,
+                    }
+                    self.yolo = sess
+                    self.runtime = 'onnxruntime'
+                    self.device = 'cpu'
+                    self._onnx_input_name = input_name
+                    self._onnx_input_hw = (in_h, in_w)
+                    self.model_classes = classes
+                    self._verify_class_capabilities()
+                    logger.info(
+                        "Loaded ONNX YOLO model '%s' on cpu via onnxruntime (%d classes, input=%sx%s)",
+                        self.model_name, len(self.model_classes), in_w, in_h
+                    )
+                    return
+                except Exception as onnx_exc:
+                    pt_fallback = self.model_path[:-5] + '.pt'
+                    logger.warning("ONNX load failed for '%s' (%s); checking PyTorch fallback", self.model_path, onnx_exc)
+                    if os.path.exists(pt_fallback):
+                        self.model_path = pt_fallback
+                        self.model_name = os.path.basename(pt_fallback)
+                    else:
+                        self.init_error = str(onnx_exc)
+                        return
 
             try:
                 from ultralytics import YOLO
@@ -111,10 +198,12 @@ class SafetyYOLOv8Detector:
 
                 _SHARED_MODELS[self.model_path] = {
                     'yolo': yolo_instance,
+                    'runtime': 'pytorch',
                     'device': self.device,
                     'classes': classes,
                 }
                 self.yolo = yolo_instance
+                self.runtime = 'pytorch'
                 self.model_classes = classes
                 self._verify_class_capabilities()
                 logger.info(
@@ -174,6 +263,85 @@ class SafetyYOLOv8Detector:
                 self.class_map[cls_id] = 'Smoke'
                 self.supported_capabilities['smoke'] = True
 
+    def _append_raw_detection(self, raw_detections, cls_id, conf, x1, y1, x2, y2, w, h, ppe_conf_threshold, worker_conf_threshold, names_lookup=None):
+        """Clips bounding coordinates, maps labels, applies domain confidence threshold, and appends detection."""
+        x1 = max(0, min(w - 1, int(x1)))
+        y1 = max(0, min(h - 1, int(y1)))
+        x2 = max(0, min(w - 1, int(x2)))
+        y2 = max(0, min(h - 1, int(y2)))
+        if x2 <= x1 or y2 <= y1:
+            return
+
+        if cls_id in self.class_map:
+            label = self.class_map[cls_id]
+        elif cls_id in self.negative_class_map:
+            label = self.negative_class_map[cls_id]
+        elif names_lookup and cls_id in names_lookup:
+            label = str(names_lookup[cls_id]).capitalize()
+        else:
+            label = str(self.model_classes.get(cls_id, cls_id)).capitalize()
+
+        is_ppe_signal = label in ('Helmet', 'Safety Vest', 'Gloves', 'Boots') or label.startswith('NO-')
+        required_conf = ppe_conf_threshold if is_ppe_signal else float(worker_conf_threshold)
+        if conf < required_conf:
+            return
+
+        raw_detections.append({
+            'cls_id': cls_id,
+            'label': label,
+            'confidence': round(conf * 100, 1),
+            'box': [x1, y1, x2, y2],
+        })
+
+    def _run_onnx_boxes(self, image_np, infer_conf):
+        """Executes YOLOv8 ONNX inference via ONNXRuntime with letterbox preprocessing and class-aware NMS."""
+        in_h, in_w = self._onnx_input_hw
+        ih, iw = image_np.shape[:2]
+        scale = min(in_w / float(iw), in_h / float(ih))
+        nw, nh = int(round(iw * scale)), int(round(ih * scale))
+        dw, dh = (in_w - nw) // 2, (in_h - nh) // 2
+
+        canvas = np.full((in_h, in_w, 3), 114, dtype=np.uint8)
+        canvas[dh:dh + nh, dw:dw + nw] = cv2.resize(image_np, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        blob = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1))[None].astype(np.float32) * (1.0 / 255.0)
+
+        outputs = self.yolo.run(None, {self._onnx_input_name: blob})[0][0]
+        preds = outputs.T
+        if preds.size == 0 or preds.shape[1] <= 4:
+            return []
+
+        class_scores = preds[:, 4:]
+        scores = class_scores.max(axis=1)
+        cids = class_scores.argmax(axis=1)
+        mask = scores >= infer_conf
+        if not np.any(mask):
+            return []
+
+        sel_boxes = preds[mask, :4]
+        sel_scores = scores[mask]
+        sel_cids = cids[mask]
+
+        xywh_orig = []
+        xywh_nms = []
+        for (cx, cy, bw, bh), cid in zip(sel_boxes, sel_cids):
+            x1 = (cx - bw * 0.5 - dw) / scale
+            y1 = (cy - bh * 0.5 - dh) / scale
+            ow = bw / scale
+            oh = bh / scale
+            xywh_orig.append((x1, y1, ow, oh))
+            offset = int(cid) * 4096.0
+            xywh_nms.append([x1 + offset, y1 + offset, ow, oh])
+
+        idxs = cv2.dnn.NMSBoxes(xywh_nms, sel_scores.tolist(), float(infer_conf), 0.45)
+        if len(idxs) == 0:
+            return []
+
+        final = []
+        for k in np.array(idxs).flatten():
+            x1, y1, ow, oh = xywh_orig[k]
+            final.append((int(sel_cids[k]), float(sel_scores[k]), x1, y1, x1 + ow, y1 + oh))
+        return final
+
     def detect_image(self, image_np, confidence_threshold=0.35):
         """Runs genuine YOLOv8 inference, PPE association, compliance evaluation, and rendering."""
         if image_np is None or image_np.size == 0:
@@ -199,55 +367,41 @@ class SafetyYOLOv8Detector:
         ppe_conf_threshold = min(0.30, float(confidence_threshold))
 
         try:
-            import torch
-            with torch.no_grad():
-                results = self.yolo(
-                    image_np,
-                    verbose=False,
-                    conf=infer_conf,
-                    imgsz=self.imgsz,
-                    device=self.device,
-                )[0]
-            for box in results.boxes:
-                cls_id = int(box.cls[0])
-                conf = float(box.conf[0])
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
-
-                x1 = max(0, min(w - 1, x1))
-                y1 = max(0, min(h - 1, y1))
-                x2 = max(0, min(w - 1, x2))
-                y2 = max(0, min(h - 1, y2))
-                if x2 <= x1 or y2 <= y1:
-                    continue
-
-                if cls_id in self.class_map:
-                    label = self.class_map[cls_id]
-                elif cls_id in self.negative_class_map:
-                    label = self.negative_class_map[cls_id]
-                else:
-                    label = results.names[cls_id].capitalize()
-
-                is_ppe_signal = label in ('Helmet', 'Safety Vest', 'Gloves', 'Boots') or label.startswith('NO-')
-                required_conf = ppe_conf_threshold if is_ppe_signal else float(confidence_threshold)
-                if conf < required_conf:
-                    continue
-
-                raw_detections.append({
-                    'cls_id': cls_id,
-                    'label': label,
-                    'confidence': round(conf * 100, 1),
-                    'box': [x1, y1, x2, y2],
-                })
+            if self.runtime == 'onnxruntime':
+                for cls_id, conf, x1, y1, x2, y2 in self._run_onnx_boxes(image_np, infer_conf):
+                    self._append_raw_detection(
+                        raw_detections, cls_id, conf, x1, y1, x2, y2, w, h,
+                        ppe_conf_threshold, confidence_threshold
+                    )
+            else:
+                import torch
+                with torch.no_grad():
+                    results = self.yolo(
+                        image_np,
+                        verbose=False,
+                        conf=infer_conf,
+                        imgsz=self.imgsz,
+                        device=self.device,
+                    )[0]
+                for box in results.boxes:
+                    cls_id = int(box.cls[0])
+                    conf = float(box.conf[0])
+                    x1, y1, x2, y2 = map(int, box.xyxy[0])
+                    self._append_raw_detection(
+                        raw_detections, cls_id, conf, x1, y1, x2, y2, w, h,
+                        ppe_conf_threshold, confidence_threshold, names_lookup=results.names
+                    )
         except Exception as ex:
             logger.error("YOLO inference error: %s", ex)
             raise
         finally:
-            try:
-                import torch
-                if self.device == 'cuda' and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+            if self.runtime != 'onnxruntime':
+                try:
+                    import torch
+                    if self.device == 'cuda' and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
             _INFERENCE_SEMAPHORE.release()
 
         workers = [d for d in raw_detections if d['label'] == 'Worker']

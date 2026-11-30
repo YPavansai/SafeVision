@@ -375,6 +375,7 @@ class MediaProcessor:
             'model_capabilities': self.detector.supported_capabilities,
             'model_info': {
                 'model_name': self.detector.model_name,
+                'runtime': getattr(self.detector, 'runtime', 'pytorch'),
                 'total_classes': len(self.detector.model_classes),
             },
         }

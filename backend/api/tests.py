@@ -1374,10 +1374,11 @@ class FullCentralWorkerAndPPEMonitoringPipelineTestCase(TestCase):
             self.skipTest('Real construction/worker photos missing')
 
         # 1) Unidentified worker via live video-frame endpoint (no face registered in DB)
-        unknown_img = cv2.imread(unknown_img_path)
+        with open(unknown_img_path, 'rb') as uf:
+            unknown_b64 = 'data:image/jpeg;base64,' + base64.b64encode(uf.read()).decode('utf-8')
         vf_unknown = self.client.post(
             '/api/analysis/video-frame/',
-            json.dumps({'photo_base64': self._to_b64(unknown_img), 'camera_id': 'CAM-E2E-PPE', 'frame_num': 0}),
+            json.dumps({'photo_base64': unknown_b64, 'camera_id': 'CAM-E2E-PPE', 'frame_num': 0}),
             content_type='application/json',
             **self.auth,
         )

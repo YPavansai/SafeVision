@@ -1453,6 +1453,7 @@ def analyze_video_frame(request):
     stream_url = request.data.get('stream_url')
     camera = _resolve_camera(request)
     record_violations = str(request.data.get('record_violations', 'true')).lower() in ('true', '1', 'yes')
+    include_frame_b64 = str(request.data.get('include_frame_b64', 'true')).lower() not in ('false', '0', 'no')
 
     try:
         frame_num = max(0, int(request.data.get('frame_num', 0)))
@@ -1507,8 +1508,10 @@ def analyze_video_frame(request):
         face_threshold=face_thresh,
     )
 
-    _, buffer = cv2.imencode('.jpg', res['annotated_frame'])
-    frame_b64 = base64.b64encode(buffer).decode('utf-8')
+    frame_b64 = None
+    if include_frame_b64:
+        _, buffer = cv2.imencode('.jpg', res['annotated_frame'])
+        frame_b64 = base64.b64encode(buffer).decode('utf-8')
 
     recorded_violations = []
     # Track event lifecycle: maintain active violation PKs per session so restoration or departure auto-resolves
@@ -1615,7 +1618,7 @@ def analyze_video_frame(request):
         stage_diag['violations_saved'] = 'none'
 
     return Response({
-        'frame_b64': f"data:image/jpeg;base64,{frame_b64}",
+        'frame_b64': f"data:image/jpeg;base64,{frame_b64}" if frame_b64 else None,
         'frame_width': res.get('frame_width', frame.shape[1]),
         'frame_height': res.get('frame_height', frame.shape[0]),
         'source_name': source_name,

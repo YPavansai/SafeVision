@@ -45,6 +45,50 @@ function getStatusPillStyle(tone) {
   return { background: 'rgba(148, 163, 184, 0.14)', color: 'var(--text-dark-secondary)', border: '1px solid rgba(148, 163, 184, 0.28)' };
 }
 
+const MAX_AI_RETRIES = 5;
+
+function classifyAiError(err) {
+  const status = err?.response?.status;
+  const backendMsg = err?.response?.data?.error || err?.response?.data?.detail;
+  const rawMsg = backendMsg || err?.message || 'Unknown transport failure';
+
+  if (status === 401 || status === 403) {
+    return {
+      code: 'AUTHENTICATION FAILED',
+      stopRetrying: true,
+      detail: `HTTP ${status}: ${rawMsg}`,
+    };
+  }
+  if (err?.code === 'ECONNABORTED' || /timeout|abort/i.test(err?.message || '')) {
+    return {
+      code: 'REQUEST TIMEOUT',
+      stopRetrying: false,
+      detail: `Timeout while awaiting AI server response (${rawMsg})`,
+    };
+  }
+  if (status === 502 || status === 503 || status === 504 || !err?.response || rawMsg === 'Network Error') {
+    return {
+      code: 'BACKEND UNAVAILABLE',
+      stopRetrying: false,
+      detail: status
+        ? `HTTP ${status} from API gateway (${rawMsg})`
+        : 'Network Error / connection interrupted while contacting AI backend',
+    };
+  }
+  if (/not initialized|model|yolo|onnx|weights/i.test(rawMsg)) {
+    return {
+      code: 'MODEL INITIALIZATION FAILED',
+      stopRetrying: false,
+      detail: `HTTP ${status}: ${rawMsg}`,
+    };
+  }
+  return {
+    code: 'FRAME PROCESSING FAILED',
+    stopRetrying: false,
+    detail: status ? `HTTP ${status}: ${rawMsg}` : rawMsg,
+  };
+}
+
 export default function LiveVideoPlayer({
   activeStreamType = 'prebuilt',
   selectedVideo = 'construction_1.mp4',
@@ -57,6 +101,8 @@ export default function LiveVideoPlayer({
   const [videoPlaying, setVideoPlaying] = useState(false);
   const [aiStatus, setAiStatus] = useState('IDLE'); // 'IDLE' | 'ACTIVE' | 'ERROR'
   const [aiError, setAiError] = useState('');
+  const [aiErrorCode, setAiErrorCode] = useState('');
+  const [retryCount, setRetryCount] = useState(0);
   const [webcamError, setWebcamError] = useState('');
   const [currentFrame, setCurrentFrame] = useState(0);
   const [frameData, setFrameData] = useState(null);
@@ -70,6 +116,7 @@ export default function LiveVideoPlayer({
   const readyPollRef = useRef(null);
   const inFlightRef = useRef(false);
   const abortControllerRef = useRef(null);
+  const consecutiveErrorsRef = useRef(0);
   const webcamFrameRef = useRef(0);
   const webcamVideoRef = useRef(null);
   const webcamCanvasRef = useRef(null);
@@ -153,10 +200,13 @@ export default function LiveVideoPlayer({
       webcamVideoRef.current.srcObject = null;
     }
 
+    consecutiveErrorsRef.current = 0;
+    setRetryCount(0);
     setCameraConnected(false);
     setVideoPlaying(false);
     setAiStatus('IDLE');
     setAiError('');
+    setAiErrorCode('');
     setFrameData(null);
     clearOverlayCanvas();
 
@@ -348,6 +398,33 @@ export default function LiveVideoPlayer({
     }
   };
 
+  const handleAiFailure = useCallback((err) => {
+    const info = classifyAiError(err);
+    const nextFailures = consecutiveErrorsRef.current + 1;
+    consecutiveErrorsRef.current = nextFailures;
+    setRetryCount(nextFailures);
+    setAiStatus('ERROR');
+    setAiErrorCode(info.code);
+
+    const reqUrl = `${api.defaults.baseURL || '/api'}/analysis/video-frame/`;
+    console.error(`[SafeVision AI] ${info.code} on POST ${reqUrl} (attempt ${nextFailures}/${MAX_AI_RETRIES}): ${info.detail}`);
+
+    if (info.stopRetrying || nextFailures >= MAX_AI_RETRIES) {
+      monitoringActiveRef.current = false;
+      setMonitoringActive(false);
+      clearTimersAndRequests();
+      const reason = info.stopRetrying
+        ? `${info.detail}. Please sign in again.`
+        : `${info.detail}. Auto-retry paused after ${MAX_AI_RETRIES} failures — live camera remains active. Click Start Monitoring to retry.`;
+      setAiError(reason);
+      appendStageLog(`${info.code}: ${reason}`, 'error');
+      return;
+    }
+
+    setAiError(`${info.detail} — live camera stays active`);
+    appendStageLog(`${info.code} (${nextFailures}/${MAX_AI_RETRIES}): ${info.detail}`, 'error');
+  }, [appendStageLog, clearTimersAndRequests]);
+
   const processWebcamFrame = useCallback(async () => {
     const vid = webcamVideoRef.current;
     if (!monitoringActiveRef.current || inFlightRef.current) return;
@@ -356,20 +433,21 @@ export default function LiveVideoPlayer({
     inFlightRef.current = true;
     const controller = new AbortController();
     abortControllerRef.current = controller;
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
 
     try {
       const canvas = webcamCanvasRef.current || (webcamCanvasRef.current = document.createElement('canvas'));
-      canvas.width = vid.videoWidth;
-      canvas.height = vid.videoHeight;
+      const scale = Math.min(1, 640 / vid.videoWidth);
+      canvas.width = Math.max(1, Math.round(vid.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(vid.videoHeight * scale));
       const ctx = canvas.getContext('2d');
       ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-      const photoBase64 = canvas.toDataURL('image/jpeg', 0.8);
+      const photoBase64 = canvas.toDataURL('image/jpeg', 0.75);
 
       const frameIdx = webcamFrameRef.current;
       webcamFrameRef.current = frameIdx + 1;
       appendStageLog(`6. Frame captured (#${frameIdx}, ${canvas.width}x${canvas.height}).`);
-      appendStageLog(`7. Frame #${frameIdx} sent to backend AI pipeline.`);
+      appendStageLog(`7. Frame #${frameIdx} sent to ${api.defaults.baseURL || '/api'}/analysis/video-frame/.`);
 
       const res = await api.post(
         '/analysis/video-frame/',
@@ -378,17 +456,21 @@ export default function LiveVideoPlayer({
           frame_num: frameIdx,
           camera_id: selectedCameraIdRef.current || undefined,
           record_violations: true,
+          include_frame_b64: false,
         },
-        { signal: controller.signal, timeout: 15000 }
+        { signal: controller.signal, timeout: 20000 }
       );
 
       if (!monitoringActiveRef.current) return;
 
       const data = res.data;
+      consecutiveErrorsRef.current = 0;
+      setRetryCount(0);
       setCurrentFrame(frameIdx + 1);
       setFrameData(data);
       setAiStatus('ACTIVE');
       setAiError('');
+      setAiErrorCode('');
 
       const diag = data.stage_diagnostics || {};
       appendStageLog(
@@ -402,15 +484,7 @@ export default function LiveVideoPlayer({
       if (!monitoringActiveRef.current || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
         return;
       }
-      const msg =
-        err?.response?.data?.error ||
-        err?.response?.data?.detail ||
-        (err?.code === 'ECONNABORTED' || err?.message?.includes('timeout') || err?.message?.includes('abort')
-          ? 'AI inference request timed out — live camera feed continues unaffected.'
-          : err?.message || 'AI frame processing error.');
-      setAiStatus('ERROR');
-      setAiError(msg);
-      appendStageLog(`AI frame error (video unaffected): ${msg}`, 'error');
+      handleAiFailure(err);
     } finally {
       clearTimeout(timeoutId);
       if (abortControllerRef.current === controller) {
@@ -418,7 +492,7 @@ export default function LiveVideoPlayer({
       }
       inFlightRef.current = false;
     }
-  }, [appendStageLog]);
+  }, [appendStageLog, handleAiFailure]);
 
   const fetchFrame = async (frameNum, vName, sUrl) => {
     if (inFlightRef.current) return;
@@ -435,28 +509,28 @@ export default function LiveVideoPlayer({
           camera_id: selectedCameraIdRef.current || undefined,
           record_violations: true,
         },
-        { signal: controller.signal, timeout: 15000 }
+        { signal: controller.signal, timeout: 20000 }
       );
       if (!monitoringActiveRef.current) return;
+      consecutiveErrorsRef.current = 0;
+      setRetryCount(0);
       setFrameData(res.data);
       setAiStatus('ACTIVE');
       setAiError('');
+      setAiErrorCode('');
       if (res.data.violations?.length > 0 && soundEnabledRef.current) {
         playAlertSound();
       }
     } catch (err) {
       if (!monitoringActiveRef.current || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
-      const msg = err?.response?.data?.error || err?.message || 'Frame AI fetch failed';
-      setAiStatus('ERROR');
-      setAiError(msg);
-      appendStageLog(`Stream AI error: ${msg}`, 'error');
+      handleAiFailure(err);
     } finally {
       if (abortControllerRef.current === controller) abortControllerRef.current = null;
       inFlightRef.current = false;
     }
   };
 
-  // Sequential non-overlapping scheduler when monitoringActive === true
+  // Sequential non-overlapping scheduler with exponential backoff when monitoringActive === true
   useEffect(() => {
     if (!monitoringActive) {
       clearTimersAndRequests();
@@ -477,7 +551,10 @@ export default function LiveVideoPlayer({
         }
       }
       if (!cancelled && monitoringActiveRef.current) {
-        captureTimerRef.current = setTimeout(tick, 550);
+        const failures = consecutiveErrorsRef.current;
+        const nextDelayMs =
+          failures > 0 ? Math.min(16000, 1500 * Math.pow(2, failures - 1)) : 700;
+        captureTimerRef.current = setTimeout(tick, nextDelayMs);
       }
     };
 
@@ -489,7 +566,10 @@ export default function LiveVideoPlayer({
   }, [monitoringActive, activeStreamType, videoName, customStreamUrl, clearTimersAndRequests, processWebcamFrame]);
 
   const handleStartMonitoring = async () => {
+    consecutiveErrorsRef.current = 0;
+    setRetryCount(0);
     setAiError('');
+    setAiErrorCode('');
     if (activeStreamType === 'webcam') {
       const vid = webcamVideoRef.current;
       const alreadyStreaming =
@@ -505,7 +585,7 @@ export default function LiveVideoPlayer({
       }
       monitoringActiveRef.current = true;
       setMonitoringActive(true);
-      appendStageLog('Monitoring started: capturing webcam frames for YOLO + ByteTrack + ArcFace + PPE.');
+      appendStageLog('Monitoring started: capturing resized 640px webcam frames (1–1.5 FPS) for YOLO + ByteTrack + ArcFace + PPE.');
     } else {
       setCameraConnected(true);
       setVideoPlaying(true);
@@ -696,7 +776,7 @@ export default function LiveVideoPlayer({
           VIDEO: {videoPlaying ? 'PLAYING' : 'STOPPED'}
         </span>
         <span style={{ ...getStatusPillStyle(aiStatus === 'ACTIVE' ? 'emerald' : aiStatus === 'ERROR' ? 'rose' : 'muted'), padding: '4px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
-          AI PROCESSING: {aiStatus}
+          AI PROCESSING: {aiStatus}{aiStatus === 'ERROR' && aiErrorCode ? ` (${aiErrorCode})` : ''}
         </span>
         <span style={{ ...getStatusPillStyle(monitoringActive ? 'cyan' : 'muted'), padding: '4px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
           MONITORING: {monitoringActive ? 'ACTIVE' : 'STOPPED'}
@@ -720,11 +800,11 @@ export default function LiveVideoPlayer({
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <AlertTriangle size={17} style={{ flexShrink: 0 }} />
-            <span><strong>AI Processing Warning:</strong> {aiError}</span>
+            <span><strong>{aiErrorCode || 'AI Processing Warning'}:</strong> {aiError}</span>
           </div>
           {monitoringActive && (
             <span style={{ fontSize: '0.72rem', color: 'var(--text-dark-secondary)', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <RefreshCw size={12} /> Auto-retrying frames
+              <RefreshCw size={12} /> Backoff retry ({retryCount}/{MAX_AI_RETRIES})
             </span>
           )}
         </div>

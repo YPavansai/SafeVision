@@ -22,8 +22,8 @@ class SafetyDetectionPipelineTestCase(TestCase):
         self.assertIsNotNone(self.detector.yolo, "YOLO model should be loaded")
         self.assertGreater(len(self.detector.model_classes), 0, "Model classes should be non-empty")
 
-        # Default SafeVision weights (ppe_yolov8.pt) must support Worker + all 4 PPE categories
-        self.assertEqual(self.detector.model_name, 'ppe_yolov8.pt')
+        # Default SafeVision weights (ppe_yolov8.onnx / ppe_yolov8.pt) must support Worker + all 4 PPE categories
+        self.assertIn(self.detector.model_name, ('ppe_yolov8.onnx', 'ppe_yolov8.pt'))
         self.assertTrue(self.detector.supported_capabilities['worker'], "Worker must be supported")
         self.assertTrue(self.detector.supported_capabilities['helmet'], "Helmet must be supported in ppe_yolov8.pt")
         self.assertTrue(self.detector.supported_capabilities['safety_vest'], "Safety Vest must be supported in ppe_yolov8.pt")

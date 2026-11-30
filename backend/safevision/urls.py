@@ -63,12 +63,16 @@ def health_check(request):
         db_ok = False
 
     ai_ready = False
+    ai_model = None
+    ai_runtime = None
     worker_status = {'mode': 'unknown', 'status': 'UNKNOWN'}
     try:
         from api.views import processor
         from api.job_runner import get_worker_backend_status
         sys_st = processor.get_system_status()
         ai_ready = (sys_st.get('yolov8') == 'ONLINE' and sys_st.get('arcface') == 'ONLINE')
+        ai_model = getattr(processor.detector, 'model_name', None)
+        ai_runtime = getattr(processor.detector, 'runtime', None)
         worker_status = get_worker_backend_status()
     except Exception:
         ai_ready = False
@@ -79,6 +83,8 @@ def health_check(request):
         'service': 'SafeVision API',
         'database': db_ok,
         'ai_ready': ai_ready,
+        'ai_model': ai_model,
+        'ai_runtime': ai_runtime,
         'background_worker': worker_status,
     }, status=code)
 
