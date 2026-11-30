@@ -12,8 +12,9 @@ from .tracker import ByteTrackWorkerTracker
 
 class MediaProcessor:
     """
-    SafeVision Pipeline Processor with Thread-Safe Singleton YOLO Detector,
-    Session-Isolated ByteTrack Trackers, and Bounded Resource Management.
+    SafeVision Pipeline Processor:
+    Person Detection (YOLOv8) -> ByteTrack Tracking -> Face Recognition (ArcFace)
+    -> Worker Identity Association -> Anatomical PPE Analysis.
     """
 
     def __init__(self):
@@ -24,12 +25,11 @@ class MediaProcessor:
         self._tracker_lock = threading.Lock()
 
     def _get_session_tracker(self, session_key=None):
-        """Returns an isolated tracker per (admin_user, stream) to prevent cross-user interference."""
+        """Returns an isolated tracker per (admin_user, stream/camera) to prevent cross-user interference."""
         if not session_key:
             return self.tracker
         now = time.monotonic()
         with self._tracker_lock:
-            # Evict stale sessions (> 5 minutes idle)
             stale = [k for k, v in self._session_trackers.items() if now - v['last_used'] > 300]
             for k in stale:
                 del self._session_trackers[k]
@@ -67,11 +67,62 @@ class MediaProcessor:
             },
         }
 
-    def process_image(self, input_path, save_output=True, confidence_threshold=0.40):
+    def _associate_worker_faces(self, frame_np, workers_analysis, enrolled_workers, threshold=None):
         """
-        Processes a static image file, executes genuine YOLOv8 object detection,
-        performs anatomical PPE-to-worker association, renders annotations,
-        and saves output image with a unique collision-free filename.
+        Attempts facial recognition strictly inside each worker's upper body/head crop.
+        Enforces unique assignment per frame and retains UNIDENTIFIED when uncertain.
+        """
+        if not workers_analysis or not enrolled_workers or frame_np is None or frame_np.size == 0:
+            return
+
+        h, w = frame_np.shape[:2]
+        claimed_worker_ids = {}
+
+        for w_info in workers_analysis:
+            wx1, wy1, wx2, wy2 = w_info['box']
+            wh = max(1, wy2 - wy1)
+            ww = max(1, wx2 - wx1)
+            # Crop head/upper torso region with slight padding
+            cx1 = max(0, int(wx1 - 0.05 * ww))
+            cx2 = min(w, int(wx2 + 0.05 * ww))
+            cy1 = max(0, int(wy1 - 0.05 * wh))
+            cy2 = min(h, int(wy1 + 0.55 * wh))
+            head_crop = frame_np[cy1:cy2, cx1:cx2]
+            if head_crop.size == 0 or head_crop.shape[0] < 32 or head_crop.shape[1] < 32:
+                continue
+
+            details = self.face_recognizer.extract_embedding_with_details(head_crop, allow_fallback=False)
+            if not details or not details['embedding']:
+                continue
+            if not details['quality'].get('liveness_passed', True):
+                continue
+
+            matched, score, _ = self.face_recognizer.match_worker_with_diagnostics(
+                details['embedding'], enrolled_workers, threshold=threshold
+            )
+            if matched is not None:
+                prev_claim = claimed_worker_ids.get(matched.worker_id)
+                if prev_claim and prev_claim['score'] >= score:
+                    continue
+                if prev_claim:
+                    prev_w = prev_claim['w_info']
+                    prev_w['worker_pk'] = None
+                    prev_w['worker_code'] = None
+                    prev_w['worker_name'] = 'UNIDENTIFIED'
+                    prev_w['employee_number'] = ''
+                    prev_w['identity_confidence'] = 0.0
+
+                claimed_worker_ids[matched.worker_id] = {'score': score, 'w_info': w_info}
+                w_info['worker_pk'] = matched.id
+                w_info['worker_code'] = matched.worker_id
+                w_info['worker_name'] = matched.full_name
+                w_info['employee_number'] = matched.employee_number or matched.worker_id
+                w_info['identity_confidence'] = score
+
+    def process_image(self, input_path, save_output=True, confidence_threshold=0.40, enrolled_workers=None, face_threshold=None):
+        """
+        Processes a static image file, executes YOLOv8 detection, optional face identity
+        association, anatomical PPE-to-worker association, and saves annotated image.
         """
         if not os.path.exists(input_path):
             raise FileNotFoundError(f"Image not found at {input_path}")
@@ -83,6 +134,27 @@ class MediaProcessor:
         annotated_img, detections, violations, workers_analysis = self.detector.detect_image(
             img, confidence_threshold=confidence_threshold
         )
+
+        # Associate verified registered workers if provided and re-render annotations cleanly
+        if enrolled_workers and workers_analysis:
+            self._associate_worker_faces(img, workers_analysis, enrolled_workers, threshold=face_threshold)
+            for w_info in workers_analysis:
+                w_info.setdefault('worker_name', 'UNIDENTIFIED')
+                w_info.setdefault('worker_code', None)
+            # Re-render annotated copy with verified names if any were matched
+            if any(w.get('worker_code') for w in workers_analysis):
+                annotated_img = img.copy()
+                if max(img.shape[:2]) > self.detector.max_dim:
+                    scale = self.detector.max_dim / float(max(img.shape[:2]))
+                    annotated_img = cv2.resize(
+                        annotated_img,
+                        (int(img.shape[1] * scale), int(img.shape[0] * scale)),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                ppe_items = [d for d in detections if d['label'] in ('Helmet', 'Safety Vest', 'Gloves', 'Boots')]
+                machinery = [d for d in detections if 'Machinery' in d['label']]
+                hazards_d = [d for d in detections if d['label'] in ('Fire', 'Smoke')]
+                self.detector.render_annotations(annotated_img, workers_analysis, ppe_items, machinery, hazards_d)
 
         hazards = [d for d in detections if d['label'] in ['Fire', 'Smoke']]
         safety_score = self.calculate_safety_score(workers_analysis, hazards, violations)
@@ -106,7 +178,6 @@ class MediaProcessor:
         if save_output:
             cv2.imwrite(output_filepath, annotated_img)
 
-        # Explicitly release large numpy arrays
         del img
         del annotated_img
 
@@ -121,9 +192,10 @@ class MediaProcessor:
             'model_capabilities': self.detector.supported_capabilities,
         }
 
-    def process_video_frame(self, frame_np, frame_num=0, confidence_thresh=0.40, session_key=None):
+    def process_video_frame(self, frame_np, frame_num=0, confidence_thresh=0.40, session_key=None, enrolled_workers=None, face_threshold=None):
         """
-        Processes a single video frame for live monitoring stream with session-isolated tracking.
+        Integrated pipeline:
+        Person Detection -> ByteTrack Tracking -> Face Recognition -> Identity Association -> PPE Analysis.
         """
         annotated_frame, detections, violations, workers_analysis = self.detector.detect_image(
             frame_np, confidence_threshold=confidence_thresh
@@ -134,6 +206,78 @@ class MediaProcessor:
             tracked_workers, active_count = tracker.update(
                 detections, frame_num, workers_analysis=workers_analysis
             )
+
+            # Face recognition only on tracks without a recent verified identity
+            if enrolled_workers and tracked_workers:
+                h, w = frame_np.shape[:2]
+                for tw in tracked_workers:
+                    num_tid = tw['numeric_track_id']
+                    tinfo = tracker.active_tracks.get(num_tid, {})
+                    id_age = abs(frame_num - tinfo.get('identity_verified_frame', -9999))
+                    need_verify = (not tw.get('worker_id')) or (id_age >= 15)
+                    if not need_verify:
+                        continue
+
+                    wx1, wy1, wx2, wy2 = tw['box']
+                    wh = max(1, wy2 - wy1)
+                    ww = max(1, wx2 - wx1)
+                    cx1 = max(0, int(wx1 - 0.05 * ww))
+                    cx2 = min(w, int(wx2 + 0.05 * ww))
+                    cy1 = max(0, int(wy1 - 0.05 * wh))
+                    cy2 = min(h, int(wy1 + 0.55 * wh))
+                    head_crop = frame_np[cy1:cy2, cx1:cx2]
+                    if head_crop.size == 0 or head_crop.shape[0] < 32 or head_crop.shape[1] < 32:
+                        continue
+
+                    details = self.face_recognizer.extract_embedding_with_details(head_crop, allow_fallback=False)
+                    if not details or not details['embedding']:
+                        continue
+                    if not details['quality'].get('liveness_passed', True):
+                        continue
+
+                    matched, score, _ = self.face_recognizer.match_worker_with_diagnostics(
+                        details['embedding'], enrolled_workers, threshold=face_threshold
+                    )
+                    if matched is not None:
+                        tracker.assign_worker_identity(
+                            num_tid,
+                            {
+                                'worker_pk': matched.id,
+                                'worker_id': matched.worker_id,
+                                'worker_name': matched.full_name,
+                                'employee_number': matched.employee_number or matched.worker_id,
+                                'confidence': score,
+                            },
+                            frame_num,
+                        )
+                        tw['worker_pk'] = matched.id
+                        tw['worker_id'] = matched.worker_id
+                        tw['worker_name'] = matched.full_name
+                        tw['employee_number'] = matched.employee_number or matched.worker_id
+                        tw['identity_confidence'] = score
+
+        # Attach track & verified worker metadata back to workers_analysis and violations
+        box_to_track = {tuple(tw['box']): tw for tw in tracked_workers}
+        idx_to_track = {}
+        for w_info in workers_analysis:
+            tw = box_to_track.get(tuple(w_info['box']))
+            if tw:
+                w_info['track_id'] = tw['track_id']
+                w_info['worker_pk'] = tw.get('worker_pk')
+                w_info['worker_code'] = tw.get('worker_id')
+                w_info['worker_name'] = tw.get('worker_name') or 'UNIDENTIFIED'
+                w_info['employee_number'] = tw.get('employee_number') or ''
+                w_info['identity_confidence'] = tw.get('identity_confidence') or 0.0
+                idx_to_track[f"Worker #{w_info['worker_id']}"] = tw
+
+        for v in violations:
+            tw = idx_to_track.get(v.get('worker_id'))
+            if tw:
+                v['tracking_id'] = tw['track_id']
+                v['worker_pk'] = tw.get('worker_pk')
+                v['worker_code'] = tw.get('worker_id') or 'UNIDENTIFIED'
+                v['worker_name'] = tw.get('worker_name') or 'UNIDENTIFIED'
+                v['employee_number'] = tw.get('employee_number') or ''
 
         hazards = [d for d in detections if d['label'] in ['Fire', 'Smoke']]
         safety_score = self.calculate_safety_score(workers_analysis, hazards, violations)

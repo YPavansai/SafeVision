@@ -1,15 +1,21 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Play, Pause, Square, RefreshCw, Volume2, VolumeX, ShieldAlert, Users, Flame, Activity, Wifi, Camera } from 'lucide-react';
+import { Play, Pause, Square, Volume2, VolumeX, Activity } from 'lucide-react';
 import api from '../../services/api';
 
-export default function LiveVideoPlayer({ activeStreamType = 'prebuilt', selectedVideo = 'construction_1.mp4', customStreamUrl = '' }) {
+export default function LiveVideoPlayer({
+  activeStreamType = 'prebuilt',
+  selectedVideo = 'construction_1.mp4',
+  customStreamUrl = '',
+  selectedCameraId = '',
+  cameraMetadata = null,
+}) {
   const [isPlaying, setIsPlaying] = useState(true);
   const [currentFrame, setCurrentFrame] = useState(0);
   const [frameData, setFrameData] = useState(null);
-  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState(false);
   const [videoName, setVideoName] = useState(selectedVideo);
-  const [webcamActive, setWebcamActive] = useState(false);
   const intervalRef = useRef(null);
+  const inFlightRef = useRef(false);
   const webcamVideoRef = useRef(null);
   const webcamCanvasRef = useRef(null);
 
@@ -22,11 +28,13 @@ export default function LiveVideoPlayer({ activeStreamType = 'prebuilt', selecte
       stopWebcamStream();
       fetchFrame(0, selectedVideo, customStreamUrl);
     }
-  }, [selectedVideo, customStreamUrl, activeStreamType]);
+    return () => stopWebcamStream();
+  }, [selectedVideo, customStreamUrl, activeStreamType, selectedCameraId]);
 
   useEffect(() => {
     if (isPlaying) {
       intervalRef.current = setInterval(() => {
+        if (document.hidden || inFlightRef.current) return;
         if (activeStreamType === 'webcam') {
           processWebcamFrame();
         } else {
@@ -36,74 +44,75 @@ export default function LiveVideoPlayer({ activeStreamType = 'prebuilt', selecte
             return next;
           });
         }
-      }, 250);
-    } else {
-      if (intervalRef.current) clearInterval(intervalRef.current);
+      }, 450);
+    } else if (intervalRef.current) {
+      clearInterval(intervalRef.current);
     }
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
     };
-  }, [isPlaying, videoName, customStreamUrl, activeStreamType]);
+  }, [isPlaying, videoName, customStreamUrl, activeStreamType, selectedCameraId]);
 
   const startWebcamStream = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
       if (webcamVideoRef.current) {
         webcamVideoRef.current.srcObject = stream;
-        setWebcamActive(true);
       }
-    } catch (err) {
-      console.warn("Webcam access error: using stream fallback.");
-      setWebcamActive(false);
+    } catch {
+      console.warn('Webcam unavailable.');
     }
   };
 
   const stopWebcamStream = () => {
     if (webcamVideoRef.current && webcamVideoRef.current.srcObject) {
-      const tracks = webcamVideoRef.current.srcObject.getTracks();
-      tracks.forEach(t => t.stop());
-      setWebcamActive(false);
+      webcamVideoRef.current.srcObject.getTracks().forEach((t) => t.stop());
     }
   };
 
   const processWebcamFrame = async () => {
-    if (!webcamVideoRef.current || !webcamVideoRef.current.srcObject) return;
-
-    const canvas = webcamCanvasRef.current || document.createElement('canvas');
-    canvas.width = 640;
-    canvas.height = 480;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(webcamVideoRef.current, 0, 0, 640, 480);
-    const photoBase64 = canvas.toDataURL('image/jpeg', 0.7);
-
+    if (!webcamVideoRef.current || !webcamVideoRef.current.srcObject || webcamVideoRef.current.readyState < 2) return;
+    inFlightRef.current = true;
     try {
+      const canvas = webcamCanvasRef.current || document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 480;
+      canvas.getContext('2d').drawImage(webcamVideoRef.current, 0, 0, 640, 480);
+      const photoBase64 = canvas.toDataURL('image/jpeg', 0.72);
       const res = await api.post('/analysis/video-frame/', {
         photo_base64: photoBase64,
-        frame_num: currentFrame
+        frame_num: currentFrame,
+        camera_id: selectedCameraId || undefined,
       });
       setFrameData(res.data);
-      if (res.data.violations && res.data.violations.length > 0 && soundEnabled) {
+      if (res.data.violations?.length > 0 && soundEnabled) {
         playAlertSound();
       }
-    } catch (e) {
-      // Fallback telemetry
+    } catch {
+      // Ignore transient frame errors
+    } finally {
+      inFlightRef.current = false;
     }
   };
 
   const fetchFrame = async (frameNum, vName, sUrl) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       const res = await api.post('/analysis/video-frame/', {
         video_name: vName,
         stream_url: sUrl,
-        frame_num: frameNum
+        frame_num: frameNum,
+        camera_id: selectedCameraId || undefined,
       });
       setFrameData(res.data);
-
-      if (res.data.violations && res.data.violations.length > 0 && soundEnabled && isPlaying) {
+      if (res.data.violations?.length > 0 && soundEnabled && isPlaying) {
         playAlertSound();
       }
     } catch (err) {
       console.error('Frame fetch error:', err);
+    } finally {
+      inFlightRef.current = false;
     }
   };
 
@@ -114,67 +123,52 @@ export default function LiveVideoPlayer({ activeStreamType = 'prebuilt', selecte
       const gain = audioCtx.createGain();
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-      gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+      gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
       osc.connect(gain);
       gain.connect(audioCtx.destination);
       osc.start();
-      osc.stop(audioCtx.currentTime + 0.2);
-    } catch (e) {
-      // Audio fallback
+      osc.stop(audioCtx.currentTime + 0.15);
+    } catch {
+      // Ignore audio block
     }
   };
 
-  const togglePlay = () => setIsPlaying(!isPlaying);
-  const stopAnalysis = () => {
-    setIsPlaying(false);
-    setCurrentFrame(0);
-  };
-
-  const hasHelmet = frameData?.detections ? anyLabel(frameData.detections, 'Helmet') : true;
-  const hasVest = frameData?.detections ? anyLabel(frameData.detections, 'Safety Vest') : true;
-  const hasGloves = frameData?.detections ? anyLabel(frameData.detections, 'Gloves') : false;
-
-  function anyLabel(arr, label) {
-    return arr.some(d => d.label === label);
-  }
+  const leadWorker = frameData?.tracked_workers?.[0] || null;
+  const leadDetConf = frameData?.detections?.[0]?.confidence;
 
   return (
-    <div className="glass-panel" style={{ padding: '1.5rem', borderRadius: '20px' }}>
-      {/* Stream HUD Bar Header */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+    <div className="glass-panel" style={{ padding: 'clamp(1rem, 2.5vw, 1.5rem)', borderRadius: '20px' }}>
+      <div className="sv-page-header" style={{ marginBottom: '1rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
           <div className="pulse-dot-danger" />
-          <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>
-            Monitoring Feed: <span style={{ color: 'var(--cyan-primary)', fontFamily: 'var(--font-mono)' }}>
-              {activeStreamType === 'webcam' ? 'Live Laptop Webcam CCTV' : (customStreamUrl ? `Wireless (${customStreamUrl})` : videoName)}
+          <h3 style={{ fontSize: 'clamp(0.95rem, 2vw, 1.1rem)', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            Feed: <span style={{ color: 'var(--cyan-primary)', fontFamily: 'var(--font-mono)' }}>
+              {cameraMetadata ? `${cameraMetadata.camera_id} (${cameraMetadata.zone})` : (activeStreamType === 'webcam' ? 'Live Webcam' : (customStreamUrl || videoName))}
             </span>
           </h3>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <button
-            onClick={() => setSoundEnabled(!soundEnabled)}
-            className="btn-secondary"
-            style={{ padding: '6px 12px', fontSize: '0.8rem' }}
-          >
-            {soundEnabled ? <Volume2 size={16} color="var(--amber-primary)" /> : <VolumeX size={16} color="var(--text-dark-muted)" />}
-            <span>{soundEnabled ? "Audio On" : "Audio Muted"}</span>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+          <button onClick={() => setSoundEnabled(!soundEnabled)} className="btn-secondary" style={{ padding: '6px 10px', minHeight: '36px', fontSize: '0.78rem' }}>
+            {soundEnabled ? <Volume2 size={15} color="var(--amber-primary)" /> : <VolumeX size={15} />}
+            <span className="sv-hide-mobile">{soundEnabled ? 'Audio On' : 'Muted'}</span>
           </button>
-          <button onClick={togglePlay} className="btn-primary" style={{ padding: '6px 16px', fontSize: '0.85rem' }}>
-            {isPlaying ? <Pause size={16} /> : <Play size={16} />}
-            <span>{isPlaying ? 'Pause Stream' : 'Start AI Analysis'}</span>
+          <button onClick={() => setIsPlaying(!isPlaying)} className="btn-primary" style={{ padding: '6px 14px', minHeight: '36px', fontSize: '0.8rem' }}>
+            {isPlaying ? <Pause size={15} /> : <Play size={15} />}
+            <span>{isPlaying ? 'Pause' : 'Resume'}</span>
           </button>
-          <button onClick={stopAnalysis} className="btn-secondary" style={{ padding: '6px 12px', fontSize: '0.85rem' }}>
-            <Square size={14} /> Stop
+          <button onClick={() => { setIsPlaying(false); setCurrentFrame(0); }} className="btn-secondary" style={{ padding: '6px 10px', minHeight: '36px', fontSize: '0.8rem' }}>
+            <Square size={14} />
           </button>
         </div>
       </div>
 
-      {/* Main Stream Window */}
+      {/* Main Stream Viewport */}
       <div style={{
         position: 'relative',
         width: '100%',
-        height: '420px',
+        aspectRatio: '16 / 9',
+        maxHeight: '440px',
         backgroundColor: '#050811',
         borderRadius: '16px',
         overflow: 'hidden',
@@ -185,108 +179,82 @@ export default function LiveVideoPlayer({ activeStreamType = 'prebuilt', selecte
       }}>
         {activeStreamType === 'webcam' ? (
           <div style={{ position: 'relative', width: '100%', height: '100%' }}>
-            <video
-              ref={webcamVideoRef}
-              autoPlay
-              playsInline
-              muted
-              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-            />
-            {/* Webcam Live Overlay Reticle */}
-            <div style={{
-              position: 'absolute',
-              top: '50%',
-              left: '50%',
-              transform: 'translate(-50%, -50%)',
-              width: '260px',
-              height: '320px',
-              border: '2px dashed var(--cyan-primary)',
-              borderRadius: '20px',
-              boxShadow: '0 0 30px rgba(6, 182, 212, 0.25)',
-              pointerEvents: 'none'
-            }} />
+            <video ref={webcamVideoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
           </div>
         ) : frameData?.frame_b64 ? (
-          <img
-            src={frameData.frame_b64}
-            alt="Monitoring Stream"
-            style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-          />
+          <img src={frameData.frame_b64} alt="Monitoring Stream" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
         ) : (
-          <div style={{ color: 'var(--text-dark-muted)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+          <div style={{ color: 'var(--text-dark-muted)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px', padding: '1rem', textAlign: 'center' }}>
             <Activity className="animate-spin" size={32} color="var(--cyan-primary)" />
-            <p>Initializing AI Safety Stream Pipeline...</p>
+            <p style={{ fontSize: '0.85rem' }}>Initializing AI Safety Stream Pipeline...</p>
           </div>
         )}
 
-        {/* HUD Top Left Stats */}
-        <div style={{ position: 'absolute', top: '1rem', left: '1rem', display: 'flex', gap: '8px', zIndex: 10 }}>
-          <div style={{ background: 'rgba(15, 23, 42, 0.88)', backdropFilter: 'blur(8px)', padding: '6px 12px', borderRadius: '8px', border: '1px solid var(--border-dark)', fontSize: '0.78rem', fontWeight: 600 }}>
-            Active Personnel: <strong style={{ color: '#ffffff' }}>{frameData?.active_worker_count || 1}</strong>
+        <div style={{ position: 'absolute', top: '0.75rem', left: '0.75rem', display: 'flex', flexWrap: 'wrap', gap: '6px', zIndex: 10 }}>
+          <div style={{ background: 'rgba(15, 23, 42, 0.88)', padding: '5px 10px', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 600 }}>
+            Tracked: <strong>{frameData?.active_worker_count ?? 0}</strong>
           </div>
-          <div style={{ background: 'rgba(15, 23, 42, 0.88)', backdropFilter: 'blur(8px)', padding: '6px 12px', borderRadius: '8px', border: '1px solid var(--border-dark)', fontSize: '0.78rem', fontWeight: 600 }}>
-            Processing Speed: <strong style={{ color: 'var(--cyan-primary)' }}>15 FPS</strong>
+          <div style={{ background: 'rgba(15, 23, 42, 0.88)', padding: '5px 10px', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 600 }}>
+            Speed: <strong style={{ color: 'var(--cyan-primary)' }}>{frameData?.processing_fps ?? 0} FPS</strong>
           </div>
-          <div style={{ background: 'rgba(15, 23, 42, 0.88)', backdropFilter: 'blur(8px)', padding: '6px 12px', borderRadius: '8px', border: '1px solid var(--border-dark)', fontSize: '0.78rem', fontWeight: 600 }}>
-            YOLO Confidence: <strong style={{ color: 'var(--emerald-primary)' }}>97.8%</strong>
-          </div>
+          {leadDetConf != null && (
+            <div style={{ background: 'rgba(15, 23, 42, 0.88)', padding: '5px 10px', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 600 }}>
+              YOLO Conf: <strong style={{ color: 'var(--emerald-primary)' }}>{leadDetConf}%</strong>
+            </div>
+          )}
         </div>
 
-        {/* Worker Status Annotation Box */}
-        <div style={{
-          position: 'absolute',
-          top: '1rem',
-          right: '1rem',
-          background: 'rgba(15, 23, 42, 0.92)',
-          backdropFilter: 'blur(12px)',
-          border: '1px solid var(--border-dark)',
-          borderRadius: '12px',
-          padding: '12px 16px',
-          fontSize: '0.8rem',
-          width: '210px',
-          zIndex: 10
-        }}>
-          <p style={{ fontWeight: 800, color: 'var(--cyan-primary)', fontFamily: 'var(--font-mono)', marginBottom: '6px' }}>
-            WORKER #01 (Pavan Sai)
-          </p>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginBottom: '8px' }}>
-            <div>Helmet: <strong style={{ color: hasHelmet ? 'var(--emerald-primary)' : 'var(--rose-primary)' }}>{hasHelmet ? '✓ Compliant' : '✗ Missing'}</strong></div>
-            <div>Safety Vest: <strong style={{ color: hasVest ? 'var(--emerald-primary)' : 'var(--rose-primary)' }}>{hasVest ? '✓ Compliant' : '✗ Missing'}</strong></div>
-            <div>Gloves: <strong style={{ color: hasGloves ? 'var(--emerald-primary)' : 'var(--rose-primary)' }}>{hasGloves ? '✓ Compliant' : '✗ Missing'}</strong></div>
-          </div>
-          <div style={{
-            fontSize: '0.7rem',
-            fontWeight: 800,
-            padding: '4px 8px',
-            borderRadius: '6px',
-            textAlign: 'center',
-            background: frameData?.violations?.length > 0 ? 'rgba(244, 63, 94, 0.2)' : 'rgba(16, 185, 129, 0.2)',
-            color: frameData?.violations?.length > 0 ? 'var(--rose-primary)' : 'var(--emerald-primary)'
+        {/* Live Identity & Compliance Overlay */}
+        {leadWorker && (
+          <div className="sv-hide-mobile" style={{
+            position: 'absolute',
+            top: '0.75rem',
+            right: '0.75rem',
+            background: 'rgba(15, 23, 42, 0.92)',
+            border: '1px solid var(--border-dark)',
+            borderRadius: '12px',
+            padding: '10px 14px',
+            fontSize: '0.78rem',
+            width: '215px',
+            zIndex: 10
           }}>
-            STATUS: {frameData?.violations?.length > 0 ? 'SAFETY VIOLATION' : 'COMPLIANT'}
+            <p style={{ fontWeight: 800, color: 'var(--cyan-primary)', fontFamily: 'var(--font-mono)', marginBottom: '4px' }}>
+              {leadWorker.worker_id ? `${leadWorker.worker_name} (${leadWorker.worker_id})` : `UNIDENTIFIED (${leadWorker.track_id})`}
+            </p>
+            <div style={{
+              fontSize: '0.7rem',
+              fontWeight: 800,
+              padding: '4px 8px',
+              borderRadius: '6px',
+              textAlign: 'center',
+              background: frameData?.violations?.length > 0 ? 'rgba(244, 63, 94, 0.2)' : 'rgba(16, 185, 129, 0.2)',
+              color: frameData?.violations?.length > 0 ? 'var(--rose-primary)' : 'var(--emerald-primary)'
+            }}>
+              STATUS: {frameData?.violations?.length > 0 ? 'SAFETY VIOLATION' : leadWorker.compliance_status}
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
-      {/* Detections Breakdown */}
-      <div style={{ marginTop: '1.25rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem' }}>
-        <div style={{ padding: '0.85rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
-          <p style={{ fontSize: '0.75rem', color: 'var(--text-dark-muted)' }}>Detected Classes</p>
-          <p style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--cyan-primary)' }}>
-            {frameData?.detections ? frameData.detections.map(d => d.label).join(', ') : 'Worker, Helmet'}
+      {/* Real Telemetry Summary */}
+      <div style={{ marginTop: '1rem', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0.85rem' }}>
+        <div style={{ padding: '0.8rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
+          <p style={{ fontSize: '0.74rem', color: 'var(--text-dark-muted)' }}>Detected Objects</p>
+          <p style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--cyan-primary)' }}>
+            {frameData?.detections?.length ? frameData.detections.map((d) => d.label).join(', ') : 'None in frame'}
           </p>
         </div>
 
-        <div style={{ padding: '0.85rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
-          <p style={{ fontSize: '0.75rem', color: 'var(--text-dark-muted)' }}>ByteTrack ID</p>
-          <p style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--amber-primary)', fontFamily: 'var(--font-mono)' }}>
-            {frameData?.tracked_workers?.length ? frameData.tracked_workers[0].track_id : 'W-001'}
+        <div style={{ padding: '0.8rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
+          <p style={{ fontSize: '0.74rem', color: 'var(--text-dark-muted)' }}>ByteTrack / Identity</p>
+          <p style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--amber-primary)', fontFamily: 'var(--font-mono)' }}>
+            {leadWorker ? `${leadWorker.track_id} • ${leadWorker.worker_id || 'UNIDENTIFIED'}` : 'Idle'}
           </p>
         </div>
 
-        <div style={{ padding: '0.85rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
-          <p style={{ fontSize: '0.75rem', color: 'var(--text-dark-muted)' }}>Active Violations</p>
-          <p style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--rose-primary)' }}>
+        <div style={{ padding: '0.8rem', background: 'rgba(255, 255, 255, 0.03)', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
+          <p style={{ fontSize: '0.74rem', color: 'var(--text-dark-muted)' }}>Frame Violations</p>
+          <p style={{ fontSize: '0.9rem', fontWeight: 700, color: 'var(--rose-primary)' }}>
             {frameData?.violations ? frameData.violations.length : 0}
           </p>
         </div>
@@ -294,4 +262,3 @@ export default function LiveVideoPlayer({ activeStreamType = 'prebuilt', selecte
     </div>
   );
 }
-

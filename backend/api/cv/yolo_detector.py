@@ -520,8 +520,14 @@ class SafetyYOLOv8Detector:
 
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
             
-            # Badge text
-            badge_text = f"Worker #{wid} | {conf}%"
+            # Badge text (displays verified worker identity if attached, else anonymous index)
+            w_label = w_info.get('worker_name')
+            if w_label and w_label != 'UNIDENTIFIED' and w_info.get('worker_code'):
+                badge_text = f"{w_label} ({w_info['worker_code']}) | {conf}%"
+            elif w_info.get('track_id'):
+                badge_text = f"UNIDENTIFIED [{w_info['track_id']}] | {conf}%"
+            else:
+                badge_text = f"Worker #{wid} | {conf}%"
             if status != 'Unverified':
                 badge_text += f" [{status}]"
             

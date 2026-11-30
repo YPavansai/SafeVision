@@ -26,7 +26,7 @@ def compute_file_sha256(filepath):
 
 def run_image_analysis_job(job_pk, processor):
     """Executes an AnalysisJob synchronously in a worker thread or Celery worker."""
-    from api.models import AnalysisJob
+    from api.models import AnalysisJob, Worker, AISystemConfig
 
     close_old_connections()
     start = time.perf_counter()
@@ -36,7 +36,17 @@ def run_image_analysis_job(job_pk, processor):
         job.error_message = ''
         job.save(update_fields=['status', 'error_message', 'updated_at'])
 
-        res = processor.process_image(job.input_path)
+        cfg = AISystemConfig.objects.first()
+        conf_thresh = cfg.confidence_threshold if cfg else 0.40
+        face_thresh = cfg.face_recognition_threshold if cfg else None
+        enrolled = list(Worker.objects.filter(is_active=True, face_enrolled=True).prefetch_related('registered_faces'))
+
+        res = processor.process_image(
+            job.input_path,
+            confidence_threshold=conf_thresh,
+            enrolled_workers=enrolled,
+            face_threshold=face_thresh,
+        )
         duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
 
         public_result = {
@@ -107,7 +117,7 @@ def enqueue_image_analysis_job(job, processor):
 
 
 def get_worker_backend_status():
-    """Reports background worker status for /api/health/."""
+    """Reports background worker status for health & system checks."""
     if getattr(settings, 'USE_CELERY', False) and getattr(settings, 'CELERY_BROKER_URL', ''):
         return {'mode': 'celery', 'status': 'CONFIGURED', 'max_active_jobs': MAX_ACTIVE_JOBS}
     return {

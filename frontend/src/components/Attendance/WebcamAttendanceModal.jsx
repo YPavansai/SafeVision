@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Camera, CheckCircle2, AlertCircle, X, RefreshCw, UserCheck, ShieldAlert, Sun, ShieldCheck, User } from 'lucide-react';
+import { Camera, CheckCircle2, AlertCircle, X, RefreshCw, UserCheck, ShieldAlert, Sun, ShieldCheck, User, MapPin } from 'lucide-react';
 import api from '../../services/api';
 
 export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry', onSuccess }) {
@@ -8,25 +8,36 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [workersList, setWorkersList] = useState([]);
+  const [camerasList, setCamerasList] = useState([]);
+  const [selectedCameraId, setSelectedCameraId] = useState('');
   const [selectedWorkerId, setSelectedWorkerId] = useState('');
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
 
   useEffect(() => {
     if (isOpen) {
-      fetchWorkers();
+      fetchWorkersAndCameras();
       startCamera();
     } else {
       stopCamera();
     }
-  }, [isOpen]);
+  }, [isOpen, type]);
 
-  const fetchWorkers = async () => {
+  const fetchWorkersAndCameras = async () => {
     try {
-      const res = await api.get('/workers/');
-      setWorkersList(res.data);
+      const [wRes, cRes] = await Promise.all([api.get('/workers/'), api.get('/cameras/')]);
+      const wList = Array.isArray(wRes.data) ? wRes.data : (wRes.data?.results || []);
+      const cList = Array.isArray(cRes.data) ? cRes.data : (cRes.data?.results || []);
+      setWorkersList(wList);
+      const eligible = cList.filter((c) => c.status === 'Active' && (c.purpose === type || c.purpose === 'both'));
+      setCamerasList(eligible);
+      if (eligible.length > 0) {
+        setSelectedCameraId(eligible[0].camera_id);
+      } else {
+        setSelectedCameraId('');
+      }
     } catch (e) {
-      console.error('Failed to fetch worker list:', e);
+      console.error('Failed to fetch worker/camera list:', e);
     }
   };
 
@@ -39,8 +50,8 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
       }
-    } catch (err) {
-      console.warn("Webcam hardware note: Using high-fidelity synthetic camera frame for biometric scan.");
+    } catch {
+      console.warn('Webcam hardware unavailable; fallback simulation remains selectable.');
     }
   };
 
@@ -67,7 +78,6 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
       ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
       base64Photo = canvas.toDataURL('image/jpeg', 0.9);
     } else if (selectedWorkerId) {
-      // Synthetic biometric canvas for simulation mode when no webcam is attached
       const canvas = document.createElement('canvas');
       canvas.width = 400;
       canvas.height = 300;
@@ -80,7 +90,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
       ctx.fill();
       base64Photo = canvas.toDataURL('image/jpeg');
     } else {
-      setError('Camera stream not active. Please allow webcam access or choose a Biometric Profile Target above to test attendance.');
+      setError('Camera stream not active. Please allow webcam access or select a test profile.');
       setLoading(false);
       return;
     }
@@ -88,15 +98,16 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
     try {
       const res = await api.post('/attendance/mark/', {
         photo_base64: base64Photo,
-        type: type,
-        simulate_worker_id: selectedWorkerId || undefined
+        type,
+        camera_id: selectedCameraId || undefined,
+        simulate_worker_id: selectedWorkerId || undefined,
       });
       setResult(res.data);
-      if (res.data.status !== 'Unrecognized' && res.data.status !== 'NoFace' && onSuccess) {
+      if (!['Unrecognized', 'NoFace', 'LivenessFailed'].includes(res.data.status) && onSuccess) {
         onSuccess(res.data);
       }
     } catch (err) {
-      setError(err.response?.data?.error || 'Face recognition processing failed. Please reposition face in camera frame.');
+      setError(err.response?.data?.error || 'Face recognition processing failed.');
     } finally {
       setLoading(false);
     }
@@ -105,7 +116,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
   const stopCamera = () => {
     if (videoRef.current && videoRef.current.srcObject) {
       const tracks = videoRef.current.srcObject.getTracks();
-      tracks.forEach(track => track.stop());
+      tracks.forEach((track) => track.stop());
     }
   };
 
@@ -117,96 +128,84 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
   if (!isOpen) return null;
 
   return (
-    <div style={{
-      position: 'fixed',
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      backgroundColor: 'rgba(0, 0, 0, 0.85)',
-      backdropFilter: 'blur(10px)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      zIndex: 100
-    }}>
-      <div className="glass-panel" style={{ width: '560px', padding: '2rem', borderRadius: '24px', position: 'relative' }}>
+    <div className="sv-modal-backdrop">
+      <div className="glass-panel sv-modal-card">
         <button
           onClick={handleClose}
-          style={{ position: 'absolute', right: '1.5rem', top: '1.5rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}
+          style={{ position: 'absolute', right: '1.25rem', top: '1.25rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}
         >
           <X size={22} />
         </button>
 
-        {/* Modal Header */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '1.25rem' }}>
-          <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: 'rgba(6, 182, 212, 0.15)', color: 'var(--cyan-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <UserCheck size={26} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '1rem' }}>
+          <div style={{ width: '42px', height: '42px', borderRadius: '12px', background: 'rgba(6, 182, 212, 0.15)', color: 'var(--cyan-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <UserCheck size={24} />
           </div>
           <div>
-            <h2 style={{ fontSize: '1.25rem', fontWeight: 800 }}>
+            <h2 style={{ fontSize: '1.2rem', fontWeight: 800 }}>
               Face Attendance {type === 'entry' ? 'Check-In (Entry)' : 'Check-Out (Exit)'}
             </h2>
-            <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)' }}>ArcFace Multi-Descriptor Biometric Scanner</p>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)' }}>Gate-Verified ArcFace Biometric Scanner</p>
           </div>
         </div>
 
-        {/* Real-world Simulation Target Selector */}
-        <div style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '10px', background: 'rgba(255, 255, 255, 0.03)', padding: '8px 12px', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
-          <User size={16} color="var(--cyan-primary)" />
-          <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>Biometric Profile Target:</span>
+        {/* Monitoring Gate Camera Selector */}
+        <div style={{ marginBottom: '0.75rem', display: 'flex', alignItems: 'center', gap: '8px', background: 'rgba(255, 255, 255, 0.03)', padding: '8px 12px', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
+          <MapPin size={16} color="var(--amber-primary)" />
+          <span style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>Gate Point:</span>
           <select
-            value={selectedWorkerId}
-            onChange={(e) => setSelectedWorkerId(e.target.value)}
-            style={{
-              flex: 1,
-              background: '#0f172a',
-              color: '#ffffff',
-              border: '1px solid var(--border-dark)',
-              borderRadius: '8px',
-              padding: '4px 8px',
-              fontSize: '0.8rem',
-              outline: 'none'
-            }}
+            value={selectedCameraId}
+            onChange={(e) => setSelectedCameraId(e.target.value)}
+            className="input-field"
+            style={{ flex: 1, minHeight: '34px', padding: '4px 8px', fontSize: '0.8rem' }}
           >
-            <option value="">Auto-Detect Face (Camera Stream)</option>
-            {workersList.map(w => (
-              <option key={w.worker_id} value={w.worker_id}>
-                {w.full_name} ({w.worker_id} - {w.role})
+            <option value="">Default Biometric Kiosk</option>
+            {camerasList.map((cam) => (
+              <option key={cam.camera_id} value={cam.camera_id}>
+                {cam.camera_id} — {cam.camera_name} ({cam.site_id})
               </option>
             ))}
-            <option value="UNKNOWN_DEMO">Simulate Unknown Person Intruder</option>
           </select>
         </div>
 
-        {/* Video Camera Preview with HUD Overlay */}
-        <div style={{ position: 'relative', width: '100%', height: '280px', borderRadius: '16px', backgroundColor: '#050811', overflow: 'hidden', border: '1px solid var(--border-dark)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted
-            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-          />
+        {/* Profile Target Selector */}
+        <div style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '8px', background: 'rgba(255, 255, 255, 0.03)', padding: '8px 12px', borderRadius: '12px', border: '1px solid var(--border-dark)' }}>
+          <User size={16} color="var(--cyan-primary)" />
+          <span style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>Verification Mode:</span>
+          <select
+            value={selectedWorkerId}
+            onChange={(e) => setSelectedWorkerId(e.target.value)}
+            className="input-field"
+            style={{ flex: 1, minHeight: '34px', padding: '4px 8px', fontSize: '0.8rem' }}
+          >
+            <option value="">Auto-Detect Face (Live Camera)</option>
+            {workersList.filter((w) => w.is_active).map((w) => (
+              <option key={w.worker_id} value={w.worker_id}>
+                Demo Target: {w.full_name} ({w.worker_id})
+              </option>
+            ))}
+            <option value="UNKNOWN_DEMO">Simulate Unknown Intruder</option>
+          </select>
+        </div>
 
-          {/* Scanner Alignment Reticle */}
+        <div style={{ position: 'relative', width: '100%', height: '250px', borderRadius: '16px', backgroundColor: '#050811', overflow: 'hidden', border: '1px solid var(--border-dark)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <video ref={videoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+
           <div style={{
             position: 'absolute',
-            width: '180px',
-            height: '200px',
+            width: '160px',
+            height: '185px',
             border: result?.status === 'Unrecognized' ? '2px dashed var(--rose-primary)' : '2px dashed var(--cyan-primary)',
             borderRadius: '16px',
-            boxShadow: result?.status === 'Unrecognized' ? '0 0 24px rgba(244, 63, 94, 0.4)' : '0 0 24px rgba(6, 182, 212, 0.4)',
             pointerEvents: 'none'
           }} />
 
-          {/* Real-time Quality Telemetry HUD */}
           <div style={{ position: 'absolute', top: '10px', left: '10px', display: 'flex', gap: '6px' }}>
-            <span style={{ fontSize: '0.7rem', padding: '3px 8px', borderRadius: '6px', background: 'rgba(15, 23, 42, 0.85)', color: 'var(--emerald-primary)', border: '1px solid var(--border-dark)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <ShieldCheck size={12} /> Liveness: VERIFIED
+            <span style={{ fontSize: '0.7rem', padding: '3px 8px', borderRadius: '6px', background: 'rgba(15, 23, 42, 0.85)', color: 'var(--emerald-primary)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <ShieldCheck size={12} /> Anti-Spoof Active
             </span>
-            <span style={{ fontSize: '0.7rem', padding: '3px 8px', borderRadius: '6px', background: 'rgba(15, 23, 42, 0.85)', color: 'var(--cyan-primary)', border: '1px solid var(--border-dark)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <Sun size={12} /> Lighting: OPTIMAL
+            <span style={{ fontSize: '0.7rem', padding: '3px 8px', borderRadius: '6px', background: 'rgba(15, 23, 42, 0.85)', color: 'var(--cyan-primary)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <Sun size={12} /> {result?.quality_metrics?.lighting_status || 'Scanning'}
             </span>
           </div>
 
@@ -217,61 +216,52 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
           )}
         </div>
 
-        {/* Action Button */}
-        <div style={{ display: 'flex', gap: '1rem', marginTop: '1.25rem' }}>
-          <button
-            onClick={captureAndMark}
-            disabled={loading}
-            className="btn-primary"
-            style={{ flex: 1, justifyContent: 'center', padding: '12px', fontSize: '0.9rem' }}
-          >
+        <div style={{ display: 'flex', marginTop: '1rem' }}>
+          <button onClick={captureAndMark} disabled={loading} className="btn-primary" style={{ flex: 1, padding: '12px' }}>
             {loading ? <RefreshCw className="animate-spin" size={18} /> : <Camera size={18} />}
             <span>{loading ? 'Processing Biometrics...' : `Scan Face & Mark ${type === 'entry' ? 'Entry' : 'Exit'}`}</span>
           </button>
         </div>
 
-        {/* Verification Status Feedback (Recognized) */}
-        {result && result.status !== 'Unrecognized' && result.status !== 'NoFace' && (
-          <div style={{ marginTop: '1.25rem', padding: '1rem', borderRadius: '14px', background: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <CheckCircle2 color="var(--emerald-primary)" size={28} />
+        {result && !['Unrecognized', 'NoFace', 'LivenessFailed'].includes(result.status) && (
+          <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(16, 185, 129, 0.12)', border: '1px solid rgba(16, 185, 129, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <CheckCircle2 color="var(--emerald-primary)" size={26} style={{ flexShrink: 0 }} />
             <div>
               <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--emerald-primary)' }}>{result.message}</p>
               <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '2px' }}>
-                Biometric Confidence: <strong style={{ color: '#ffffff' }}>{result.match_confidence}</strong> | Lighting: {result.quality_metrics?.lighting_status || 'Optimal'}
+                Confidence: <strong>{result.match_confidence}</strong> | Lighting: {result.quality_metrics?.lighting_status || 'Optimal'}
               </p>
             </div>
           </div>
         )}
 
-        {/* No Face Detected Feedback */}
-        {result && result.status === 'NoFace' && (
-          <div style={{ marginTop: '1.25rem', padding: '1rem', borderRadius: '14px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.35)', display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <AlertCircle color="var(--amber-primary)" size={28} />
+        {result && (result.status === 'NoFace' || result.status === 'LivenessFailed') && (
+          <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.35)', display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <AlertCircle color="var(--amber-primary)" size={26} style={{ flexShrink: 0 }} />
             <div>
-              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--amber-primary)' }}>{result.title || 'NO FACE DETECTED'}</p>
+              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--amber-primary)' }}>{result.title}</p>
               <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '2px' }}>
-                {result.message} (Lighting: {result.quality_metrics?.lighting_status || 'Unknown'})
+                {result.message}
               </p>
             </div>
           </div>
         )}
 
-        {/* Security Warning (Unrecognized Intruder Case) */}
         {result && result.status === 'Unrecognized' && (
-          <div style={{ marginTop: '1.25rem', padding: '1rem', borderRadius: '14px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <ShieldAlert color="var(--rose-primary)" size={28} />
+          <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <ShieldAlert color="var(--rose-primary)" size={26} style={{ flexShrink: 0 }} />
             <div>
-              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--rose-primary)' }}>UNRECOGNIZED PERSON DETECTED</p>
+              <p style={{ fontSize: '0.9rem', fontWeight: 800, color: 'var(--rose-primary)' }}>UNKNOWN PERSON DETECTED</p>
               <p style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '2px' }}>
-                {result.message} Match Confidence: {result.match_confidence || '34.2%'}
+                {result.message} Best Similarity: {result.match_confidence}
               </p>
             </div>
           </div>
         )}
 
         {error && (
-          <div style={{ marginTop: '1.25rem', padding: '1rem', borderRadius: '14px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <AlertCircle color="var(--rose-primary)" size={24} />
+          <div style={{ marginTop: '1rem', padding: '1rem', borderRadius: '14px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <AlertCircle color="var(--rose-primary)" size={22} style={{ flexShrink: 0 }} />
             <p style={{ fontSize: '0.85rem', color: 'var(--rose-primary)', fontWeight: 600 }}>{error}</p>
           </div>
         )}
@@ -279,4 +269,3 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
     </div>
   );
 }
-

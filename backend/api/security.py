@@ -1,3 +1,6 @@
+import base64
+import html
+import io
 import logging
 import os
 import re
@@ -15,6 +18,15 @@ ALLOWED_VIDEO_EXTENSIONS = {'.mp4', '.avi', '.mov', '.mkv', '.webm'}
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_BASE64_BYTES = 10 * 1024 * 1024
 _SAFE_NAME_RE = re.compile(r'[^A-Za-z0-9._-]+')
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+
+
+def sanitize_text(value, max_len=255):
+    """Strips control chars and escapes HTML/script markup to prevent stored XSS."""
+    if value is None:
+        return ''
+    cleaned = _CONTROL_CHARS_RE.sub('', str(value)).strip()
+    return html.escape(cleaned[:max_len], quote=True)
 
 
 def sanitize_display_filename(filename, fallback='upload.jpg'):
@@ -75,15 +87,12 @@ def validate_and_prepare_image(uploaded_file, max_bytes=MAX_IMAGE_BYTES):
     if len(file_bytes) > max_bytes:
         raise ValueError("Image file exceeds the 15MB size limit.")
 
-    # Verify image structure via Pillow (catches spoofed extensions & truncated headers)
-    import io
     try:
         with Image.open(io.BytesIO(file_bytes)) as pil_img:
             pil_img.verify()
     except (UnidentifiedImageError, Exception) as exc:
         raise ValueError("Uploaded file is corrupted or not a valid image.") from exc
 
-    # Decode via OpenCV to guarantee CV pipeline compatibility
     nparr = np.frombuffer(file_bytes, np.uint8)
     decoded = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
     if decoded is None or decoded.size == 0:
@@ -95,17 +104,19 @@ def validate_and_prepare_image(uploaded_file, max_bytes=MAX_IMAGE_BYTES):
 
 def decode_base64_image(data_uri, max_bytes=MAX_BASE64_BYTES):
     """Safely decodes a base64 image payload with strict size & decode checks."""
-    import base64
-
     if not data_uri or not isinstance(data_uri, str):
         raise ValueError("Image payload is required.")
     encoded_data = data_uri.split(',', 1)[1] if ',' in data_uri else data_uri
+    encoded_data = encoded_data.strip()
     if len(encoded_data) > int(max_bytes * 1.4):
         raise ValueError("Camera frame payload exceeds maximum allowed size.")
     try:
         raw_bytes = base64.b64decode(encoded_data, validate=True)
-    except Exception as exc:
-        raise ValueError("Invalid base64 image encoding.") from exc
+    except Exception:
+        try:
+            raw_bytes = base64.b64decode(encoded_data)
+        except Exception as exc:
+            raise ValueError("Invalid base64 image encoding.") from exc
     if len(raw_bytes) > max_bytes:
         raise ValueError("Decoded image exceeds maximum allowed size.")
 

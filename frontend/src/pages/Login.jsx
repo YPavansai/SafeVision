@@ -1,13 +1,15 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ShieldCheck, Lock, User, ArrowRight, AlertCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import SafetyScene3D from '../components/ThreeCanvas/SafetyScene3D';
+import ErrorBoundary from '../components/ErrorBoundary';
 import api from '../services/api';
+
+const SafetyScene3D = lazy(() => import('../components/ThreeCanvas/SafetyScene3D'));
 
 export default function Login() {
   const [username, setUsername] = useState('pavan');
-  const [password, setPassword] = useState('pavan');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [showForgot, setShowForgot] = useState(false);
@@ -22,12 +24,12 @@ export default function Login() {
     setError('');
     setLoading(true);
     try {
-      await login(username, password);
+      await login(username.trim(), password);
       navigate('/dashboard');
     } catch (err) {
       setError(
         err.response?.data?.detail ||
-        (err.response ? `Login failed (HTTP ${err.response.status}).` : 'Cannot reach server. If Render just woke up, retry in a few seconds.')
+        (err.response ? `Login failed (HTTP ${err.response.status}).` : 'Cannot reach server. If backend is waking up, retry in a few seconds.')
       );
     } finally {
       setLoading(false);
@@ -39,31 +41,15 @@ export default function Login() {
     try {
       const res = await api.post('/auth/forgot-password/', { email: forgotEmail });
       setForgotMsg(res.data.message);
-    } catch (e) {
-      setForgotMsg('Error processing request.');
+    } catch (err) {
+      setForgotMsg(err.response?.data?.error || 'Error processing request.');
     }
   };
 
   return (
-    <div style={{
-      minHeight: '100vh',
-      display: 'flex',
-      backgroundColor: 'var(--bg-dark-primary)',
-      color: 'var(--text-dark-primary)'
-    }}>
+    <div className="sv-login-layout">
       {/* Left 3D Showcase Panel */}
-      <div style={{
-        flex: 1.2,
-        background: 'linear-gradient(135deg, #0f172a 0%, #0a0f1d 100%)',
-        borderRight: '1px solid var(--border-dark)',
-        display: 'flex',
-        flexDirection: 'column',
-        justifyContent: 'space-between',
-        padding: '3rem',
-        position: 'relative',
-        overflow: 'hidden'
-      }}>
-        {/* Brand */}
+      <div className="sv-login-showcase">
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
           <div style={{
             width: '46px',
@@ -80,17 +66,19 @@ export default function Login() {
           <h1 style={{ fontSize: '1.5rem', fontWeight: 800 }}>SafeVision</h1>
         </div>
 
-        {/* 3D Helmet Canvas Container */}
-        <div style={{ height: '360px', width: '100%', margin: 'auto 0' }}>
-          <SafetyScene3D />
+        <div style={{ height: 'clamp(190px, 34vh, 340px)', width: '100%', margin: '1rem auto' }}>
+          <ErrorBoundary fallback={<div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--cyan-primary)' }}>3D Engine Standby</div>}>
+            <Suspense fallback={<div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-dark-muted)' }}>Loading 3D Showcase...</div>}>
+              <SafetyScene3D />
+            </Suspense>
+          </ErrorBoundary>
         </div>
 
-        {/* System Capabilities List */}
         <div>
-          <h2 style={{ fontSize: '1.75rem', fontWeight: 800, marginBottom: '0.5rem', background: 'linear-gradient(135deg, #ffffff 0%, #94a3b8 100%)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent' }}>
+          <h2 style={{ fontSize: 'clamp(1.25rem, 2.2vw, 1.75rem)', fontWeight: 800, marginBottom: '0.5rem', color: '#f8fafc' }}>
             Smart Construction Safety Monitoring
           </h2>
-          <p style={{ color: 'var(--text-dark-secondary)', fontSize: '0.95rem', lineHeight: '1.6' }}>
+          <p style={{ color: '#94a3b8', fontSize: '0.92rem', lineHeight: '1.6' }}>
             Real-time YOLOv8 PPE detection, ArcFace facial attendance, ByteTrack worker movement tracking, and industrial risk compliance analytics.
           </p>
         </div>
@@ -102,22 +90,22 @@ export default function Login() {
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        padding: '2rem'
+        padding: 'clamp(1rem, 3vw, 2rem)'
       }}>
-        <div className="glass-panel" style={{ width: '100%', maxWidth: '440px', padding: '2.5rem', borderRadius: '24px' }}>
+        <div className="glass-panel" style={{ width: '100%', maxWidth: '440px', padding: 'clamp(1.5rem, 4vw, 2.5rem)', borderRadius: '24px' }}>
           <h2 style={{ fontSize: '1.5rem', fontWeight: 800, marginBottom: '0.5rem' }}>Admin Portal Access</h2>
-          <p style={{ color: 'var(--text-dark-secondary)', fontSize: '0.85rem', marginBottom: '2rem' }}>
+          <p style={{ color: 'var(--text-dark-secondary)', fontSize: '0.85rem', marginBottom: '1.75rem' }}>
             Enter administrator credentials to manage construction site safety.
           </p>
 
           {error && (
-            <div style={{ padding: '0.85rem', borderRadius: '10px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', color: 'var(--rose-primary)', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '1.5rem' }}>
-              <AlertCircle size={18} />
+            <div style={{ padding: '0.85rem', borderRadius: '10px', background: 'rgba(244, 63, 94, 0.12)', border: '1px solid rgba(244, 63, 94, 0.3)', color: 'var(--rose-primary)', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '1.25rem' }}>
+              <AlertCircle size={18} style={{ flexShrink: 0 }} />
               <span>{error}</span>
             </div>
           )}
 
-          <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+          <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
             <div>
               <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)', marginBottom: '6px' }}>Username</label>
               <div style={{ position: 'relative' }}>
@@ -128,6 +116,7 @@ export default function Login() {
                   onChange={(e) => setUsername(e.target.value)}
                   className="input-field"
                   style={{ paddingLeft: '42px' }}
+                  autoComplete="username"
                   required
                 />
               </div>
@@ -141,8 +130,10 @@ export default function Login() {
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter admin password"
                   className="input-field"
                   style={{ paddingLeft: '42px' }}
+                  autoComplete="current-password"
                   required
                 />
               </div>
@@ -158,7 +149,7 @@ export default function Login() {
               </button>
             </div>
 
-            <button type="submit" className="btn-primary" style={{ width: '100%', justifyContent: 'center', padding: '12px' }} disabled={loading}>
+            <button type="submit" className="btn-primary" style={{ width: '100%', padding: '12px' }} disabled={loading}>
               <span>{loading ? 'Authenticating...' : 'Sign In as Admin'}</span>
               <ArrowRight size={18} />
             </button>
@@ -166,12 +157,11 @@ export default function Login() {
         </div>
       </div>
 
-      {/* Forgot Password Modal */}
       {showForgot && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', backdropFilter: 'blur(8px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
-          <div className="glass-panel" style={{ width: '400px', padding: '2rem', borderRadius: '20px' }}>
+        <div className="sv-modal-backdrop">
+          <div className="glass-panel sv-modal-card" style={{ maxWidth: '420px' }}>
             <h3 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '0.5rem' }}>Reset Admin Password</h3>
-            <p style={{ fontSize: '0.85rem', color: 'var(--text-dark-secondary)', marginBottom: '1.5rem' }}>Enter registered admin email for recovery link.</p>
+            <p style={{ fontSize: '0.85rem', color: 'var(--text-dark-secondary)', marginBottom: '1.25rem' }}>Enter registered admin email for recovery instructions.</p>
             <form onSubmit={handleForgotSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <input
                 type="email"
@@ -182,7 +172,7 @@ export default function Login() {
                 required
               />
               {forgotMsg && <p style={{ fontSize: '0.8rem', color: 'var(--emerald-primary)' }}>{forgotMsg}</p>}
-              <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '1rem' }}>
+              <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '0.5rem' }}>
                 <button type="button" onClick={() => setShowForgot(false)} className="btn-secondary">Close</button>
                 <button type="submit" className="btn-primary">Send Reset</button>
               </div>

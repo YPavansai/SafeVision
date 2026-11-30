@@ -22,14 +22,12 @@ const api = axios.create({
   },
 });
 
-// Interceptor to attach JWT token to every request and handle FormData
 api.interceptors.request.use(
   (config) => {
     const token = localStorage.getItem('token');
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
-    // For FormData uploads, delete Content-Type to allow browser/Axios to set multipart boundary
     if (config.data instanceof FormData) {
       delete config.headers['Content-Type'];
     }
@@ -38,17 +36,71 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// Interceptor for handling token expiration
+let isRefreshing = false;
+let refreshSubscribers = [];
+
+function onRefreshed(newToken) {
+  refreshSubscribers.forEach((cb) => cb(newToken));
+  refreshSubscribers = [];
+}
+
+function addRefreshSubscriber(cb) {
+  refreshSubscribers.push(cb);
+}
+
+function clearAuthAndRedirect() {
+  localStorage.removeItem('token');
+  localStorage.removeItem('refreshToken');
+  if (window.location.pathname !== '/login') {
+    window.location.href = '/login';
+  }
+}
+
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
-    if (error.response && error.response.status === 401) {
-      localStorage.removeItem('token');
-      localStorage.removeItem('refreshToken');
-      if (window.location.pathname !== '/login') {
-        window.location.href = '/login';
+    const originalRequest = error.config;
+    const status = error.response?.status;
+    const isAuthEndpoint = originalRequest?.url?.includes('/auth/token/');
+
+    if (status === 401 && originalRequest && !originalRequest._retry && !isAuthEndpoint) {
+      const refreshToken = localStorage.getItem('refreshToken');
+      if (!refreshToken) {
+        clearAuthAndRedirect();
+        return Promise.reject(error);
+      }
+
+      if (isRefreshing) {
+        return new Promise((resolve) => {
+          addRefreshSubscriber((newAccessToken) => {
+            originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
+            resolve(api(originalRequest));
+          });
+        });
+      }
+
+      originalRequest._retry = true;
+      isRefreshing = true;
+
+      try {
+        const refreshRes = await axios.post(`${API_BASE}/auth/token/refresh/`, { refresh: refreshToken });
+        const { access, refresh } = refreshRes.data;
+        localStorage.setItem('token', access);
+        if (refresh) {
+          localStorage.setItem('refreshToken', refresh);
+        }
+        onRefreshed(access);
+        originalRequest.headers.Authorization = `Bearer ${access}`;
+        return api(originalRequest);
+      } catch (refreshErr) {
+        refreshSubscribers = [];
+        clearAuthAndRedirect();
+        return Promise.reject(refreshErr);
+      } finally {
+        isRefreshing = false;
       }
     }
+
     return Promise.reject(error);
   }
 );

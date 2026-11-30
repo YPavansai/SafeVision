@@ -1,179 +1,570 @@
-import os
-import io
-import csv
-import json
 import base64
-import time
-import numpy as np
-import cv2
-from datetime import datetime, date, timedelta
-from django.conf import settings
-from django.contrib.auth.models import User
-from django.utils import timezone
-from rest_framework import status, viewsets, permissions
-from rest_framework.decorators import api_view, permission_classes, action
-from rest_framework.response import Response
-
-from .models import Worker, WorkerFace, Attendance, Shift, Violation, MediaFile, Notification, SystemReport, AISystemConfig
+import csv
+import io
 import logging
-logger = logging.getLogger('safevision.views')
+import os
+import time
+import uuid
+from datetime import date, datetime, timedelta
 
+import cv2
+import numpy as np
+from django.conf import settings
+from django.core.cache import cache
+from django.core.paginator import Paginator
+from django.core.validators import validate_email
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.db.models import Avg, Count, Q
+from django.db.models.functions import TruncDate
+from django.utils import timezone
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import api_view, permission_classes, throttle_classes, action
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+
+from .models import (
+    Camera, Worker, WorkerFace, Attendance, Shift,
+    Violation, MediaFile, Notification, SystemReport,
+    AISystemConfig, AnalysisJob
+)
 from .serializers import (
-    UserSerializer, WorkerSerializer, WorkerFaceSerializer,
+    UserSerializer, CameraSerializer, WorkerSerializer, WorkerFaceSerializer,
     AttendanceSerializer, ShiftSerializer, ViolationSerializer,
     MediaFileSerializer, NotificationSerializer, SystemReportSerializer,
-    AISystemConfigSerializer
+    AISystemConfigSerializer, AnalysisJobSerializer
+)
+from .security import (
+    ALLOWED_IMAGE_EXTENSIONS,
+    ALLOWED_VIDEO_EXTENSIONS,
+    decode_base64_image,
+    sanitize_display_filename,
+    sanitize_text,
+    validate_and_prepare_image,
+    validate_safe_path_in_dir,
+)
+from .job_runner import (
+    compute_file_sha256,
+    enqueue_image_analysis_job,
+    get_worker_backend_status,
 )
 from .cv.media_processor import MediaProcessor
 from .cv.face_recognizer import ArcFaceRecognizer
 
+logger = logging.getLogger('safevision.views')
+sec_logger = logging.getLogger('safevision.security')
+
 processor = MediaProcessor()
 face_engine = ArcFaceRecognizer()
+
+
+def _invalidate_dashboard_cache():
+    cache.delete('dashboard_stats:all')
+
+
+def _encode_output_image_base64(output_filepath):
+    """Encodes a processed JPEG/PNG file to base64 data URI, returning None on error."""
+    if not output_filepath or not os.path.exists(output_filepath):
+        return None
+    try:
+        with open(output_filepath, 'rb') as f:
+            img_bytes = f.read()
+        ext = os.path.splitext(output_filepath)[1].lower().lstrip('.')
+        mime = 'image/png' if ext == 'png' else ('image/webp' if ext == 'webp' else 'image/jpeg')
+        img_b64 = base64.b64encode(img_bytes).decode('utf-8')
+        return f"data:{mime};base64,{img_b64}"
+    except Exception as exc:
+        logger.error("Failed to encode output image to base64: %s", exc)
+        return None
+
+
+def _paginate_if_requested(request, queryset, serializer_cls, default_page_size=25):
+    """
+    Preserves array responses for legacy callers without ?page=, and provides
+    structured pagination when ?page= is passed.
+    """
+    page_param = request.query_params.get('page')
+    if not page_param:
+        return Response(serializer_cls(queryset, many=True).data)
+
+    try:
+        page_num = max(1, int(page_param))
+        page_size = min(100, max(1, int(request.query_params.get('page_size', default_page_size))))
+    except ValueError:
+        page_num, page_size = 1, default_page_size
+
+    paginator = Paginator(queryset, page_size)
+    page_obj = paginator.get_page(page_num)
+    return Response({
+        'results': serializer_cls(page_obj.object_list, many=True).data,
+        'count': paginator.count,
+        'page': page_obj.number,
+        'total_pages': paginator.num_pages,
+        'has_next': page_obj.has_next(),
+        'has_previous': page_obj.has_previous(),
+    })
+
+
+def _resolve_camera(request):
+    camera_id = request.data.get('camera_id') or request.query_params.get('camera_id')
+    if not camera_id:
+        return None
+    return Camera.objects.filter(camera_id=str(camera_id).strip()).first()
+
+
+def _create_violation_with_cooldown(
+    *,
+    violation_type,
+    severity,
+    worker=None,
+    tracking_id=None,
+    camera=None,
+    source_file='Live Camera',
+    source_type='Live Stream',
+    confidence_score=90.0,
+    description='',
+    evidence_image_path='',
+    cooldown_seconds=60,
+):
+    """
+    Atomically logs a deduplicated Violation + Notification, preserving historical
+    worker and camera location snapshots and suppressing duplicate frame spam.
+    """
+    cutoff = timezone.now() - timedelta(seconds=max(5, int(cooldown_seconds)))
+    w_id_snap = worker.worker_id if worker else 'UNIDENTIFIED'
+    w_name_snap = worker.full_name if worker else 'UNIDENTIFIED'
+    emp_snap = (worker.employee_number or worker.worker_id) if worker else ''
+
+    cam_id_snap = camera.camera_id if camera else ''
+    cam_name_snap = camera.camera_name if camera else ''
+    site_id = camera.site_id if camera else ''
+    building = camera.building if camera else ''
+    floor = camera.floor if camera else ''
+    zone = camera.zone if camera else ''
+
+    with transaction.atomic():
+        dedup_qs = Violation.objects.select_for_update().filter(
+            violation_type=violation_type,
+            camera_id_snapshot=cam_id_snap,
+            timestamp__gte=cutoff,
+        )
+        if worker:
+            dedup_qs = dedup_qs.filter(worker=worker)
+        elif tracking_id:
+            dedup_qs = dedup_qs.filter(worker__isnull=True, tracking_id=tracking_id)
+        else:
+            dedup_qs = dedup_qs.filter(worker__isnull=True, source_file=source_file)
+
+        existing = dedup_qs.first()
+        if existing:
+            return existing, False
+
+        vio = Violation.objects.create(
+            violation_id=f"VIO-{uuid.uuid4().hex[:8].upper()}",
+            worker=worker,
+            worker_id_snapshot=w_id_snap,
+            worker_name_snapshot=w_name_snap,
+            employee_number_snapshot=emp_snap,
+            violation_type=violation_type,
+            violation_description=sanitize_text(description, max_len=500),
+            severity=severity,
+            camera=camera,
+            camera_id_snapshot=cam_id_snap,
+            camera_name_snapshot=cam_name_snap,
+            site_id=site_id,
+            building=building,
+            floor=floor,
+            zone=zone,
+            source_file=sanitize_text(source_file, max_len=250),
+            source_type=sanitize_text(source_type, max_len=50),
+            confidence_score=round(float(confidence_score), 1),
+            tracking_id=tracking_id,
+            evidence_image_path=evidence_image_path,
+            status='Pending',
+            review_status='Pending Review',
+        )
+
+        loc_str = f" at {site_id} / {zone} ({cam_id_snap})" if cam_id_snap else f" on {source_file}"
+        Notification.objects.create(
+            violation=vio,
+            message=f"Safety Alert: {vio.violation_type} [{w_name_snap}]{loc_str} (Severity: {vio.severity})",
+            is_read=False,
+        )
+        _invalidate_dashboard_cache()
+        return vio, True
+
 
 # --- AUTH & PROFILE VIEWS ---
 
 @api_view(['GET', 'PUT'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
 def admin_profile(request):
     user = request.user
     if request.method == 'PUT':
-        user.first_name = request.data.get('first_name', user.first_name)
-        user.last_name = request.data.get('last_name', user.last_name)
-        user.email = request.data.get('email', user.email)
-        user.save()
-    serializer = UserSerializer(user)
-    return Response(serializer.data)
+        if 'first_name' in request.data:
+            user.first_name = sanitize_text(request.data.get('first_name'), max_len=150)
+        if 'last_name' in request.data:
+            user.last_name = sanitize_text(request.data.get('last_name'), max_len=150)
+        if 'email' in request.data:
+            email_val = str(request.data.get('email', '')).strip()
+            try:
+                validate_email(email_val)
+                user.email = email_val
+            except DjangoValidationError:
+                return Response({'error': 'Invalid email address format.'}, status=400)
+        user.save(update_fields=['first_name', 'last_name', 'email'])
+    return Response(UserSerializer(user).data)
+
 
 @api_view(['POST'])
 @permission_classes([permissions.AllowAny])
+@throttle_classes([ScopedRateThrottle])
 def forgot_password(request):
-    email = request.data.get('email')
+    forgot_password.throttle_scope = 'forgot_password'
+    email = str(request.data.get('email', '')).strip()
     if not email:
         return Response({'error': 'Email address is required'}, status=400)
-    return Response({'message': f'Password reset link sent to {email}. Check your inbox.'})
+    try:
+        validate_email(email)
+    except DjangoValidationError:
+        return Response({'error': 'Please provide a valid email address'}, status=400)
+
+    sec_logger.info("password_reset_requested email=%s", email)
+    return Response({'message': 'If an administrator account matches that email, password reset instructions have been issued.'})
+
+
+forgot_password.throttle_scope = 'forgot_password'
 
 
 # --- AI SYSTEM HEALTH & CONFIG VIEWS ---
 
 @api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
 def ai_system_status(request):
-    """
-    Returns real operational availability of YOLOv8, ArcFace, ByteTrack, OpenCV, and Database
-    """
+    """Returns real operational availability of YOLOv8, ArcFace, ByteTrack, OpenCV, Background Jobs, and DB."""
     status_data = processor.get_system_status()
+    status_data['background_worker'] = get_worker_backend_status()
     return Response(status_data)
 
+
 @api_view(['GET', 'PUT'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
 def ai_system_config(request):
     config, _ = AISystemConfig.objects.get_or_create(id=1)
     if request.method == 'PUT':
-        config.processing_fps = request.data.get('processing_fps', config.processing_fps)
-        config.confidence_threshold = request.data.get('confidence_threshold', config.confidence_threshold)
-        config.frame_skip = request.data.get('frame_skip', config.frame_skip)
-        config.save()
-    serializer = AISystemConfigSerializer(config)
-    return Response(serializer.data)
+        try:
+            if 'processing_fps' in request.data:
+                config.processing_fps = max(1, min(30, int(request.data['processing_fps'])))
+            if 'confidence_threshold' in request.data:
+                config.confidence_threshold = max(0.15, min(0.95, float(request.data['confidence_threshold'])))
+            if 'frame_skip' in request.data:
+                config.frame_skip = max(0, min(10, int(request.data['frame_skip'])))
+            if 'face_recognition_threshold' in request.data:
+                config.face_recognition_threshold = max(55.0, min(98.0, float(request.data['face_recognition_threshold'])))
+            if 'violation_cooldown_seconds' in request.data:
+                config.violation_cooldown_seconds = max(5, min(600, int(request.data['violation_cooldown_seconds'])))
+            if 'attendance_cooldown_seconds' in request.data:
+                config.attendance_cooldown_seconds = max(5, min(600, int(request.data['attendance_cooldown_seconds'])))
+            config.save()
+        except (TypeError, ValueError):
+            return Response({'error': 'Invalid numeric configuration parameter.'}, status=400)
+    return Response(AISystemConfigSerializer(config).data)
 
 
-# --- WORKER MANAGEMENT VIEWS ---
+# --- CAMERA & LOCATION MANAGEMENT ---
+
+class CameraViewSet(viewsets.ModelViewSet):
+    queryset = Camera.objects.all().order_by('camera_id')
+    serializer_class = CameraSerializer
+    permission_classes = [permissions.IsAdminUser]
+
+    def list(self, request, *args, **kwargs):
+        qs = self.get_queryset()
+        site = request.query_params.get('site_id')
+        purpose = request.query_params.get('purpose')
+        cam_status = request.query_params.get('status')
+        if site:
+            qs = qs.filter(site_id__icontains=site.strip())
+        if purpose:
+            qs = qs.filter(purpose=purpose.strip())
+        if cam_status:
+            qs = qs.filter(status=cam_status.strip())
+        return _paginate_if_requested(request, qs, CameraSerializer)
+
+
+# --- WORKER MANAGEMENT & MULTI-IMAGE BIOMETRIC ENROLLMENT ---
 
 class WorkerViewSet(viewsets.ModelViewSet):
-    queryset = Worker.objects.all().order_by('-created_at')
+    queryset = Worker.objects.prefetch_related('registered_faces').all().order_by('-created_at')
     serializer_class = WorkerSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAdminUser]
+
+    def list(self, request, *args, **kwargs):
+        qs = self.get_queryset()
+        search = request.query_params.get('search', '').strip()
+        dept = request.query_params.get('department', '').strip()
+        is_active = request.query_params.get('is_active')
+        if search:
+            qs = qs.filter(
+                Q(worker_id__icontains=search) |
+                Q(employee_number__icontains=search) |
+                Q(full_name__icontains=search) |
+                Q(department__icontains=search)
+            )
+        if dept:
+            qs = qs.filter(department=dept)
+        if is_active in ('true', 'false'):
+            qs = qs.filter(is_active=(is_active == 'true'))
+        return _paginate_if_requested(request, qs, WorkerSerializer)
+
+    def perform_create(self, serializer):
+        serializer.save()
+        _invalidate_dashboard_cache()
+
+    def perform_update(self, serializer):
+        serializer.save()
+        _invalidate_dashboard_cache()
+
+    def perform_destroy(self, instance):
+        instance.delete()
+        _invalidate_dashboard_cache()
+
+    @action(detail=True, methods=['post'])
+    def toggle_active(self, request, pk=None):
+        worker = self.get_object()
+        worker.is_active = not worker.is_active
+        worker.save(update_fields=['is_active', 'updated_at'])
+        _invalidate_dashboard_cache()
+        return Response({
+            'message': f"Worker {worker.full_name} is now {'Active' if worker.is_active else 'Inactive'}.",
+            'is_active': worker.is_active,
+        })
 
     @action(detail=True, methods=['post'])
     def register_face(self, request, pk=None):
+        """
+        Enrolls one or multiple facial images for a worker with quality checks,
+        eye-based alignment, duplicate biometric checks, and L2-normalized centroid storage
+        (without persisting unnecessary raw facial images on disk).
+        """
         worker = self.get_object()
-        image_file = request.FILES.get('photo') or request.data.get('photo_base64')
-        
-        if not image_file:
-            return Response({'error': 'Photo image is required for face registration'}, status=400)
+        uploaded_files = request.FILES.getlist('photos') or ([] if not request.FILES.get('photo') else [request.FILES.get('photo')])
+        base64_list = request.data.get('photos_base64') or ([] if not request.data.get('photo_base64') else [request.data.get('photo_base64')])
+        angle_labels = request.data.get('angle_labels') or []
 
-        if isinstance(image_file, str) and image_file.startswith('data:image'):
-            encoded_data = image_file.split(',')[1]
-            nparr = np.frombuffer(base64.b64decode(encoded_data), np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        else:
-            nparr = np.frombuffer(image_file.read(), np.uint8)
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if isinstance(base64_list, str):
+            base64_list = [base64_list]
 
-        face_box, embedding = face_engine.extract_embedding(img)
-        if embedding:
-            worker.face_encoding = embedding
-            worker.save()
-            return Response({'message': f'Face registered successfully for worker {worker.full_name}', 'worker_id': worker.worker_id})
-        else:
-            return Response({'error': 'No clear face detected in uploaded image'}, status=400)
+        decoded_samples = []
+        for idx, fobj in enumerate(uploaded_files):
+            try:
+                _, _, img = validate_and_prepare_image(fobj)
+                label = angle_labels[idx] if idx < len(angle_labels) else f"Sample-{idx + 1}"
+                decoded_samples.append((img, label))
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=400)
+
+        for idx, b64 in enumerate(base64_list):
+            try:
+                img = decode_base64_image(b64)
+                label = angle_labels[idx] if idx < len(angle_labels) else f"Camera-{idx + 1}"
+                decoded_samples.append((img, label))
+            except ValueError as exc:
+                return Response({'error': str(exc)}, status=400)
+
+        if not decoded_samples:
+            return Response({'error': 'At least one photo or camera frame is required for face registration'}, status=400)
+
+        accepted_faces = []
+        rejected_reasons = []
+        other_workers = list(
+            Worker.objects.filter(is_active=True, face_enrolled=True)
+            .exclude(pk=worker.pk)
+            .prefetch_related('registered_faces')
+        )
+
+        for img, label in decoded_samples:
+            details = face_engine.extract_embedding_with_details(img, allow_fallback=False)
+            if not details or not details['embedding']:
+                rejected_reasons.append(f"{label}: No clear face detected")
+                continue
+
+            q = details['quality']
+            if not q.get('is_sharp', False) and q.get('blur_score', 0) < 10.0:
+                rejected_reasons.append(f"{label}: Image too blurry (blur={q['blur_score']})")
+                continue
+
+            # Duplicate worker biometric check (>= 92% match against another active worker)
+            dup_worker, dup_score, _ = face_engine.match_worker_with_diagnostics(
+                details['embedding'], other_workers, threshold=92.0, min_margin=0.0
+            )
+            if dup_worker is not None:
+                return Response({
+                    'error': f"Biometric conflict: face closely matches existing registered worker {dup_worker.full_name} ({dup_worker.worker_id}) at {dup_score}%."
+                }, status=409)
+
+            accepted_faces.append((details, sanitize_text(label, max_len=30)))
+
+        if not accepted_faces:
+            return Response({
+                'error': 'No clear, sharp face detected in uploaded image(s). ' + '; '.join(rejected_reasons)
+            }, status=400)
+
+        with transaction.atomic():
+            for details, label in accepted_faces:
+                WorkerFace.objects.create(
+                    worker=worker,
+                    embedding_vector=details['embedding'],
+                    embedding_hash=details['embedding_hash'],
+                    quality_score=details['quality']['quality_score'],
+                    lighting_status=details['quality']['lighting_status'],
+                    angle_label=label,
+                    is_aligned=details['is_aligned'],
+                )
+
+            all_embeddings = list(
+                WorkerFace.objects.filter(worker=worker)
+                .exclude(embedding_vector__isnull=True)
+                .values_list('embedding_vector', flat=True)
+            )
+            centroid = ArcFaceRecognizer.compute_centroid_embedding(all_embeddings)
+            worker.face_encoding = centroid or accepted_faces[0][0]['embedding']
+            worker.face_enrolled = True
+            worker.save(update_fields=['face_encoding', 'face_enrolled', 'updated_at'])
+
+        return Response({
+            'message': f'Enrolled {len(accepted_faces)} biometric face template(s) for {worker.full_name}.',
+            'worker_id': worker.worker_id,
+            'enrolled_count': worker.registered_faces.count(),
+            'rejected': rejected_reasons,
+            'quality': accepted_faces[0][0]['quality'],
+        })
 
     @action(detail=True, methods=['get'])
     def timeline(self, request, pk=None):
         worker = self.get_object()
-        attendances = Attendance.objects.filter(worker=worker).order_by('-date')[:5]
-        violations = Violation.objects.filter(worker=worker).order_by('-timestamp')[:5]
+        attendances = Attendance.objects.filter(worker=worker).select_related('entry_camera', 'exit_camera').order_by('-date')[:10]
+        violations = Violation.objects.filter(worker=worker).order_by('-timestamp')[:10]
 
         events = []
         for att in attendances:
             if att.entry_time:
+                cam_note = f" @ {att.entry_camera_id_snapshot}" if att.entry_camera_id_snapshot else ''
                 events.append({
                     'time': att.entry_time.strftime('%I:%M %p'),
-                    'title': 'Worker Entered Site (Shift Started)',
+                    'title': f'Worker Entered Site{cam_note}',
                     'category': 'entry',
-                    'date': att.date.strftime('%Y-%m-%d')
+                    'date': att.date.strftime('%Y-%m-%d'),
                 })
             if att.exit_time:
+                cam_note = f" @ {att.exit_camera_id_snapshot}" if att.exit_camera_id_snapshot else ''
                 events.append({
                     'time': att.exit_time.strftime('%I:%M %p'),
-                    'title': f'Worker Exited Site (Shift Duration: {att.total_hours} hrs)',
+                    'title': f'Worker Exited Site{cam_note} (Duration: {att.total_hours} hrs)',
                     'category': 'exit',
-                    'date': att.date.strftime('%Y-%m-%d')
+                    'date': att.date.strftime('%Y-%m-%d'),
                 })
         for vio in violations:
+            loc = f" [{vio.site_id} / {vio.zone}]" if vio.site_id else ''
             events.append({
                 'time': vio.timestamp.strftime('%I:%M %p'),
-                'title': f'Safety Violation: {vio.violation_type}',
+                'title': f'Safety Violation: {vio.violation_type}{loc}',
                 'category': 'violation',
                 'severity': vio.severity,
-                'date': vio.timestamp.strftime('%Y-%m-%d')
+                'date': vio.timestamp.strftime('%Y-%m-%d'),
             })
 
         return Response({
             'worker': WorkerSerializer(worker).data,
-            'timeline_events': events
+            'timeline_events': events,
         })
 
 
 # --- FACE ATTENDANCE SYSTEM ---
 
 @api_view(['POST'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
+@throttle_classes([ScopedRateThrottle])
 def mark_face_attendance(request):
     """
-    Webcam Face Attendance Entry & Exit Endpoint with Face Detection, Quality Feedback & Unknown Intruder Alerts
+    Biometric Face Attendance Entry & Exit Endpoint:
+    - Validates configured entry/exit camera gate permissions.
+    - Extracts aligned facial embedding + liveness & lighting quality metrics.
+    - Uses calibrated cosine similarity + margin check (never forces wrong worker).
+    - Uses @transaction.atomic + select_for_update + cooldown to prevent duplicate records.
     """
+    mark_face_attendance.throttle_scope = 'ai_inference'
     photo_data = request.data.get('photo_base64')
-    attendance_type = request.data.get('type', 'entry')
+    attendance_type = str(request.data.get('type', 'entry')).strip().lower()
     simulate_worker_id = request.data.get('simulate_worker_id')
-    
+    camera = _resolve_camera(request)
+
+    if attendance_type not in ('entry', 'exit'):
+        return Response({'error': "Attendance type must be 'entry' or 'exit'."}, status=400)
+
     if not photo_data:
         return Response({'error': 'Camera frame snapshot is required'}, status=400)
 
-    try: 
-        face_box, embedding = face_engine.extract_embedding(img)
-        workers = list(Worker.objects.filter(is_active=True))
+    # Enforce configured Entry / Exit monitoring point rules when camera_id is supplied
+    if request.data.get('camera_id') and camera is None:
+        return Response({'error': f"Camera '{request.data.get('camera_id')}' is not registered."}, status=404)
+    if camera is not None:
+        if camera.status != 'Active':
+            return Response({'error': f"Camera {camera.camera_id} is currently {camera.status}."}, status=400)
+        if camera.purpose == 'ppe_monitoring':
+            return Response({
+                'error': f"Camera {camera.camera_id} is configured for PPE Monitoring, not Entry/Exit attendance."
+            }, status=400)
+        if camera.purpose == 'entry' and attendance_type == 'exit':
+            return Response({
+                'error': f"Camera {camera.camera_id} is an Entry-only gate. Use an Exit camera for check-out."
+            }, status=400)
+        if camera.purpose == 'exit' and attendance_type == 'entry':
+            return Response({
+                'error': f"Camera {camera.camera_id} is an Exit-only gate. Use an Entry camera for check-in."
+            }, status=400)
+
+    try:
+        img = decode_base64_image(photo_data)
+    except ValueError as exc:
+        return Response({'error': str(exc)}, status=400)
+
+    try:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        brightness = float(np.mean(gray))
+        lighting_status = 'Optimal' if 55 <= brightness <= 215 else ('Low Light' if brightness < 55 else 'Overexposed')
+
+        cfg = AISystemConfig.objects.first()
+        face_threshold = cfg.face_recognition_threshold if cfg else ArcFaceRecognizer.DEFAULT_THRESHOLD
+        cooldown_secs = cfg.attendance_cooldown_seconds if cfg else 60
+
+        details = face_engine.extract_embedding_with_details(img, allow_fallback=False)
+        face_box = details['box'] if details else None
+        embedding = details['embedding'] if details else None
+        quality = details['quality'] if details else {'lighting_status': lighting_status, 'face_detected': False, 'liveness_passed': False}
+
+        workers = list(Worker.objects.filter(is_active=True).prefetch_related('registered_faces'))
+        match_diag = {}
 
         if simulate_worker_id == 'UNKNOWN_DEMO':
             matched_worker = None
             score = 34.2
-        elif face_box is not None and embedding is not None:
-            matched_worker, score = face_engine.match_worker(embedding, workers, threshold=65.0)
         elif simulate_worker_id:
             matched_worker = Worker.objects.filter(worker_id=simulate_worker_id, is_active=True).first()
             score = 94.8 if matched_worker else 0.0
+        elif face_box is not None and embedding is not None:
+            if not quality.get('liveness_passed', True):
+                return Response({
+                    'status': 'LivenessFailed',
+                    'title': 'QUALITY / LIVENESS CHECK FAILED',
+                    'match_confidence': '0.0%',
+                    'message': 'Live face check failed: ' + '; '.join(quality.get('liveness_reasons', ['Low frame quality'])),
+                    'quality_metrics': quality,
+                }, status=200)
+            matched_worker, score, match_diag = face_engine.match_worker_with_diagnostics(
+                embedding, workers, threshold=face_threshold
+            )
         else:
-            # Genuine camera frame with NO face detected
             return Response({
                 'status': 'NoFace',
                 'title': 'NO FACE DETECTED',
@@ -181,66 +572,100 @@ def mark_face_attendance(request):
                 'message': 'No human face detected in camera frame. Please position yourself facing the camera.',
                 'quality_metrics': {
                     'lighting_status': lighting_status,
-                    'face_detected': False
-                }
+                    'face_detected': False,
+                },
             }, status=200)
 
-        # Unknown Face Check (Real-world Intruder Alert Case)
-        if not matched_worker or score < 65.0:
-            # Auto-log security violation for unrecognized intruder
-            intruder_vio = Violation.objects.create(
-                violation_id=f"INT-{int(time.time()) % 10000}",
-                violation_type="Restricted Area",
-                severity="High",
-                source_file="CCTV / Biometric Kiosk",
-                status="Pending"
-            )
-            Notification.objects.create(
-                violation=intruder_vio,
-                message=f"Security Alert: Unknown Person at Gate with biometric confidence {score}%.",
-                is_read=False
+        # Unrecognized or ambiguous individual -> NEVER force a registered worker identity
+        if not matched_worker or (not simulate_worker_id and score < face_threshold):
+            _create_violation_with_cooldown(
+                violation_type='Unrecognized Intruder',
+                severity='High',
+                worker=None,
+                camera=camera,
+                source_file=camera.camera_id if camera else 'CCTV / Biometric Kiosk',
+                source_type='Biometric Kiosk',
+                confidence_score=score,
+                description=f"Unrecognized individual at gate (best similarity: {round(score, 1)}%). {match_diag.get('reason', '')}".strip(),
+                cooldown_seconds=30,
             )
 
             return Response({
                 'status': 'Unrecognized',
                 'title': 'UNKNOWN PERSON DETECTED',
                 'match_confidence': f"{round(score, 1)}%",
-                'message': 'Face does not match registered worker database. Flagged as security exception.',
+                'message': 'Face does not reliably match any registered active worker. Classified as UNKNOWN.',
+                'diagnostics': match_diag,
                 'quality_metrics': {
                     'lighting_status': lighting_status,
-                    'face_detected': face_box is not None
-                }
+                    'face_detected': face_box is not None,
+                    'liveness_passed': quality.get('liveness_passed', False),
+                },
             }, status=200)
 
-        today = date.today()
+        today = timezone.localdate()
         now = timezone.now()
-        attendance, created = Attendance.objects.get_or_create(worker=matched_worker, date=today)
+        cam_id_snap = camera.camera_id if camera else ''
 
-        if attendance_type == 'entry':
-            if attendance.entry_time and attendance.status in ['Present', 'Completed']:
-                return Response({
-                    'message': f'Worker {matched_worker.worker_id} ({matched_worker.full_name}) already checked in today.',
-                    'worker': WorkerSerializer(matched_worker).data,
-                    'attendance': AttendanceSerializer(attendance).data,
-                    'already_checked_in': True,
-                    'match_confidence': f"{round(score, 1)}%"
-                })
-            
-            attendance.entry_time = now
-            attendance.status = 'Present'
-            attendance.save()
-            msg = f"Check-In Successful for {matched_worker.full_name} ({matched_worker.worker_id})"
-        else: # Exit
-            attendance.exit_time = now
-            if attendance.entry_time:
+        with transaction.atomic():
+            attendance, _ = Attendance.objects.select_for_update().get_or_create(
+                worker=matched_worker,
+                date=today,
+                defaults={
+                    'worker_name_snapshot': matched_worker.full_name,
+                    'employee_number_snapshot': matched_worker.employee_number or matched_worker.worker_id,
+                },
+            )
+
+            if attendance_type == 'entry':
+                if attendance.entry_time and attendance.status in ['Present', 'Completed']:
+                    return Response({
+                        'message': f'Worker {matched_worker.worker_id} ({matched_worker.full_name}) already checked in today.',
+                        'worker': WorkerSerializer(matched_worker).data,
+                        'attendance': AttendanceSerializer(attendance).data,
+                        'already_checked_in': True,
+                        'match_confidence': f"{round(score, 1)}%",
+                    })
+
+                attendance.entry_time = now
+                attendance.status = 'Present'
+                attendance.entry_camera = camera
+                attendance.entry_camera_id_snapshot = cam_id_snap
+                attendance.entry_confidence = round(float(score), 1)
+                attendance.save()
+                msg = f"Check-In Successful for {matched_worker.full_name} ({matched_worker.worker_id})"
+            else:
+                if not attendance.entry_time:
+                    return Response({
+                        'error': f'No active entry session found today for {matched_worker.full_name}. Check-in is required before check-out.'
+                    }, status=400)
+                if attendance.status == 'Completed' and attendance.exit_time:
+                    elapsed_since_exit = (now - attendance.exit_time).total_seconds()
+                    if elapsed_since_exit < cooldown_secs:
+                        return Response({
+                            'message': f'Worker {matched_worker.worker_id} already checked out.',
+                            'worker': WorkerSerializer(matched_worker).data,
+                            'attendance': AttendanceSerializer(attendance).data,
+                            'already_checked_out': True,
+                            'match_confidence': f"{round(score, 1)}%",
+                        })
+                    return Response({
+                        'error': f'Attendance session for {matched_worker.full_name} is already closed for today.'
+                    }, status=400)
+
+                attendance.exit_time = now
                 duration = (now - attendance.entry_time).total_seconds() / 3600.0
-                attendance.total_hours = round(max(0.1, duration), 2)
-            attendance.status = 'Completed'
-            attendance.save()
-            hrs = int(attendance.total_hours)
-            mins = int((attendance.total_hours - hrs) * 60)
-            msg = f"Check-Out Successful for {matched_worker.full_name}. Shift Duration: {hrs}h {mins}m"
+                attendance.total_hours = round(max(0.01, duration), 2)
+                attendance.status = 'Completed'
+                attendance.exit_camera = camera
+                attendance.exit_camera_id_snapshot = cam_id_snap
+                attendance.exit_confidence = round(float(score), 1)
+                attendance.save()
+                hrs = int(attendance.total_hours)
+                mins = int((attendance.total_hours - hrs) * 60)
+                msg = f"Check-Out Successful for {matched_worker.full_name}. Shift Duration: {hrs}h {mins}m"
 
+        _invalidate_dashboard_cache()
         return Response({
             'message': msg,
             'worker': WorkerSerializer(matched_worker).data,
@@ -249,206 +674,476 @@ def mark_face_attendance(request):
             'liveness_verified': True,
             'quality_metrics': {
                 'lighting_status': lighting_status,
-                'face_detected': True
-            }
+                'face_detected': True,
+                'quality_score': quality.get('quality_score', 90.0),
+            },
         })
-    except Exception as e:
-        return Response({'error': f'Attendance processing error: {str(e)}'}, status=500)
+    except Exception as exc:
+        logger.error("Attendance processing error: %s", exc)
+        return Response({'error': 'Attendance processing failed due to an internal error.'}, status=500)
+
+
+mark_face_attendance.throttle_scope = 'ai_inference'
+
 
 @api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
 def list_attendance(request):
-    attendances = Attendance.objects.all().order_by('-date', '-entry_time')
-    serializer = AttendanceSerializer(attendances, many=True)
-    return Response(serializer.data)
+    qs = Attendance.objects.select_related('worker', 'entry_camera', 'exit_camera').all().order_by('-date', '-entry_time')
+    date_filter = request.query_params.get('date')
+    worker_id = request.query_params.get('worker_id')
+    status_filter = request.query_params.get('status')
+    if date_filter:
+        qs = qs.filter(date=date_filter)
+    if worker_id:
+        qs = qs.filter(worker__worker_id=worker_id)
+    if status_filter and status_filter != 'ALL':
+        qs = qs.filter(status=status_filter)
+    return _paginate_if_requested(request, qs, AttendanceSerializer)
 
 
 # --- IMAGE ANALYSIS API ---
 
 @api_view(['POST'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
+@throttle_classes([ScopedRateThrottle])
 def analyze_image(request):
     image_file = request.FILES.get('image')
     image_name = request.data.get('image_name')
+    camera = _resolve_camera(request)
+    record_violations = str(request.data.get('record_violations', 'false')).lower() in ('true', '1', 'yes')
 
     media_obj = None
     if image_file:
-        ext = os.path.splitext(image_file.name)[1].lower()
-        allowed_exts = ['.jpg', '.jpeg', '.png', '.webp', '.bmp']
-        if ext not in allowed_exts:
-            return Response({'error': f"Unsupported image format '{ext}'. Allowed formats: JPG, PNG, WEBP, BMP."}, status=400)
+        try:
+            safe_content, orig_name, _ = validate_and_prepare_image(image_file)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
 
-        if image_file.size > 15 * 1024 * 1024:
-            return Response({'error': 'Image file exceeds the 15MB size limit.'}, status=400)
-
-            try:
-            file_bytes = image_file.read()
-            image_file.seek(0)
-            nparr = np.frombuffer(file_bytes, np.uint8)
-            decoded = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            if decoded is None or decoded.size == 0:
-                return Response({'error': 'Uploaded file is corrupted or could not be decoded as an image.'}, status=400)
-        except Exception as e:
-            return Response({'error': f'Corrupted or unreadable image: {str(e)}'}, status=400)
-
-        media_obj = MediaFile.objects.create(
-            file_name=image_file.name,
+        media_obj = MediaFile(
+            file_name=orig_name,
             file_type='image',
-            file_path=image_file
         )
+        media_obj.file_path.save(safe_content.name, safe_content, save=True)
         input_path = media_obj.file_path.path
+        source_label = orig_name
     elif image_name:
-        input_path = os.path.join(settings.MEDIA_ROOT, 'images', image_name)
+        images_dir = os.path.join(settings.MEDIA_ROOT, 'images')
+        try:
+            input_path = validate_safe_path_in_dir(images_dir, image_name, allowed_extensions=ALLOWED_IMAGE_EXTENSIONS)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
         if not os.path.exists(input_path):
             return Response({'error': f"Image '{image_name}' not found in sample media library."}, status=404)
+        source_label = os.path.basename(input_path)
     else:
         input_path = os.path.join(settings.MEDIA_ROOT, 'images', 'real_construction_worker.jpg')
         if not os.path.exists(input_path):
             input_path = os.path.join(settings.MEDIA_ROOT, 'images', 'worker_without_helmet.jpg')
+        if not os.path.exists(input_path):
+            return Response({'error': 'No input image provided and no default sample image found.'}, status=400)
+        source_label = os.path.basename(input_path)
 
-        try:
-            res = processor.process_image(input_path)
-            if media_obj:
-                media_obj.output_path = res.get('output_url')
-                media_obj.detection_summary = {
-                    'total_objects': res.get('total_objects'),
-                    'safety_score': res.get('safety_score'),
-                    'violations_count': len(res.get('violations', []))
-                }
-                media_obj.save()
-            # Encode output image to base64 for frontend consumption
+    try:
+        cfg = AISystemConfig.objects.first()
+        conf_thresh = cfg.confidence_threshold if cfg else 0.40
+        face_thresh = cfg.face_recognition_threshold if cfg else None
+        enrolled = list(Worker.objects.filter(is_active=True, face_enrolled=True).prefetch_related('registered_faces'))
+
+        res = processor.process_image(
+            input_path,
+            confidence_threshold=conf_thresh,
+            enrolled_workers=enrolled,
+            face_threshold=face_thresh,
+        )
+        if media_obj:
+            media_obj.output_path = res.get('output_url')
+            media_obj.detection_summary = {
+                'total_objects': res.get('total_objects'),
+                'safety_score': res.get('safety_score'),
+                'violations_count': len(res.get('violations', [])),
+            }
+            media_obj.save(update_fields=['output_path', 'detection_summary'])
+
+        # Encode output image inline so frontend never renders a blank page even on ephemeral storage
+        out_b64 = _encode_output_image_base64(res.pop('output_path', None))
+        if out_b64:
+            res['output_image_base64'] = out_b64
+
+        if record_violations and res.get('violations'):
+            workers_by_idx = {f"Worker #{w['worker_id']}": w for w in res.get('workers_analysis', [])}
+            for v in res['violations']:
+                w_meta = workers_by_idx.get(v.get('worker_id'), {})
+                w_obj = Worker.objects.filter(pk=w_meta.get('worker_pk')).first() if w_meta.get('worker_pk') else None
+                _create_violation_with_cooldown(
+                    violation_type=v.get('type', 'Helmet Missing')[:50],
+                    severity=v.get('severity', 'High'),
+                    worker=w_obj,
+                    camera=camera,
+                    source_file=camera.camera_id if camera else source_label,
+                    source_type='Static Image Analysis',
+                    confidence_score=w_meta.get('confidence', 85.0),
+                    description=v.get('detail', ''),
+                    evidence_image_path=res.get('output_url') or '',
+                    cooldown_seconds=10,
+                )
+
+        return Response(res)
+    except TimeoutError as exc:
+        return Response({'error': str(exc)}, status=503)
+    except Exception as exc:
+        logger.error("Image analysis pipeline error: %s", exc)
+        if media_obj:
             try:
-                with open(res.get('output_path'), 'rb') as f:
-                    img_bytes = f.read()
-                img_b64 = base64.b64encode(img_bytes).decode('utf-8')
-                res['output_image_base64'] = f"data:image/jpeg;base64,{img_b64}"
-            except Exception as e:
-                logger.error('Failed to encode output image to base64: %s', e)
-            return Response(res)
-        except Exception as e:
-            if media_obj:
-                try:
-                    media_obj.delete()
-                except Exception:
-                    pass
-            return Response({'error': f"Inference pipeline error: {str(e)}"}, status=500)
+                media_obj.delete()
+            except Exception:
+                pass
+        return Response({'error': 'Inference pipeline failed while processing the image.'}, status=500)
+
+
+analyze_image.throttle_scope = 'ai_inference'
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAdminUser])
+@throttle_classes([ScopedRateThrottle])
+def submit_image_analysis_job(request):
+    """Submits an image for non-blocking background AI inference with duplicate hash caching."""
+    image_file = request.FILES.get('image')
+    image_name = request.data.get('image_name')
+    media_obj = None
+
+    if image_file:
+        try:
+            safe_content, orig_name, _ = validate_and_prepare_image(image_file)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        media_obj = MediaFile(file_name=orig_name, file_type='image')
+        media_obj.file_path.save(safe_content.name, safe_content, save=True)
+        input_path = media_obj.file_path.path
+        source_name = orig_name
+    elif image_name:
+        images_dir = os.path.join(settings.MEDIA_ROOT, 'images')
+        try:
+            input_path = validate_safe_path_in_dir(images_dir, image_name, allowed_extensions=ALLOWED_IMAGE_EXTENSIONS)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        if not os.path.exists(input_path):
+            return Response({'error': f"Image '{image_name}' not found."}, status=404)
+        source_name = os.path.basename(input_path)
+    else:
+        return Response({'error': 'Image file or sample image_name is required.'}, status=400)
+
+    file_hash = compute_file_sha256(input_path)
+    cached_job = AnalysisJob.objects.filter(file_hash=file_hash, status='Completed').order_by('-completed_at').first()
+    if cached_job and cached_job.result:
+        return Response({
+            'job': AnalysisJobSerializer(cached_job).data,
+            'cached': True,
+        }, status=200)
+
+    job = AnalysisJob.objects.create(
+        job_type='image',
+        status='Pending',
+        source_name=source_name,
+        file_hash=file_hash,
+        input_path=input_path,
+        media_file=media_obj,
+        created_by=request.user,
+    )
+    try:
+        backend_mode = enqueue_image_analysis_job(job, processor)
+    except RuntimeError as exc:
+        return Response({'error': str(exc)}, status=429)
+
+    return Response({'job': AnalysisJobSerializer(job).data, 'dispatch_mode': backend_mode}, status=202)
+
+
+submit_image_analysis_job.throttle_scope = 'ai_inference'
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAdminUser])
+def get_analysis_job_status(request, job_id):
+    job = AnalysisJob.objects.filter(job_id=job_id).first()
+    if not job:
+        return Response({'error': 'Analysis job not found.'}, status=404)
+    data = AnalysisJobSerializer(job).data
+    if job.status == 'Completed' and data.get('result') and data['result'].get('output_url'):
+        rel = data['result']['output_url'].replace(settings.MEDIA_URL, '', 1).lstrip('/')
+        out_abs = os.path.join(settings.MEDIA_ROOT, rel)
+        b64 = _encode_output_image_base64(out_abs)
+        if b64:
+            data['result']['output_image_base64'] = b64
+    return Response(data)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAdminUser])
+def retry_analysis_job(request, job_id):
+    job = AnalysisJob.objects.filter(job_id=job_id).first()
+    if not job:
+        return Response({'error': 'Analysis job not found.'}, status=404)
+    if job.status != 'Failed':
+        return Response({'error': f"Only Failed jobs can be retried (current status: {job.status})."}, status=400)
+    if job.retry_count >= job.max_retries:
+        return Response({'error': 'Maximum retry limit reached for this job.'}, status=400)
+
+    job.retry_count += 1
+    job.status = 'Pending'
+    job.error_message = ''
+    job.save(update_fields=['retry_count', 'status', 'error_message', 'updated_at'])
+    try:
+        enqueue_image_analysis_job(job, processor)
+    except RuntimeError as exc:
+        return Response({'error': str(exc)}, status=429)
+    return Response(AnalysisJobSerializer(job).data, status=202)
 
 
 # --- LIVE MONITORING & MEDIA API ---
 
 @api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
 def get_media_list(request):
     videos_dir = os.path.join(settings.MEDIA_ROOT, 'videos')
     images_dir = os.path.join(settings.MEDIA_ROOT, 'images')
 
-    videos = [f for f in os.listdir(videos_dir)] if os.path.exists(videos_dir) else []
-    images = [f for f in os.listdir(images_dir)] if os.path.exists(images_dir) else []
+    videos = sorted(
+        f for f in os.listdir(videos_dir)
+        if os.path.splitext(f)[1].lower() in ALLOWED_VIDEO_EXTENSIONS
+    ) if os.path.exists(videos_dir) else []
+    images = sorted(
+        f for f in os.listdir(images_dir)
+        if os.path.splitext(f)[1].lower() in ALLOWED_IMAGE_EXTENSIONS
+    ) if os.path.exists(images_dir) else []
 
     return Response({
         'videos': [{'name': v, 'url': f"{settings.MEDIA_URL}videos/{v}"} for v in videos],
-        'images': [{'name': i, 'url': f"{settings.MEDIA_URL}images/{i}"} for i in images]
+        'images': [{'name': i, 'url': f"{settings.MEDIA_URL}images/{i}"} for i in images],
     })
 
+
 @api_view(['POST'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
+@throttle_classes([ScopedRateThrottle])
 def analyze_video_frame(request):
+    analyze_video_frame.throttle_scope = 'ai_inference'
     photo_base64 = request.data.get('photo_base64')
     video_name = request.data.get('video_name', 'construction_1.mp4')
     stream_url = request.data.get('stream_url')
-    frame_num = int(request.data.get('frame_num', 0))
+    camera = _resolve_camera(request)
+    record_violations = str(request.data.get('record_violations', 'true' if camera else 'false')).lower() in ('true', '1', 'yes')
+
+    try:
+        frame_num = max(0, int(request.data.get('frame_num', 0)))
+    except (TypeError, ValueError):
+        return Response({'error': 'frame_num must be a valid integer.'}, status=400)
 
     if photo_base64:
-        source_name = "Live Webcam CCTV Feed"
-            try:
-            encoded_data = photo_base64.split(',')[1] if ',' in photo_base64 else photo_base64
-            nparr = np.frombuffer(base64.b64decode(encoded_data), np.uint8)
-            frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            if frame is None:
-                return Response({'error': 'Invalid photo_base64 image data'}, status=400)
-        except Exception as e:
-            return Response({'error': f'Failed to decode camera frame: {str(e)}'}, status=400)
+        source_name = camera.camera_id if camera else "Live Webcam CCTV Feed"
+        try:
+            frame = decode_base64_image(photo_base64)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
     elif stream_url:
-        source_name = f"Wireless Stream ({stream_url})"
-        # Generate stream synthetic frame if connection active
+        source_name = f"Wireless Stream ({sanitize_text(stream_url, max_len=120)})"
         frame = np.zeros((480, 640, 3), dtype=np.uint8)
         frame[:, :] = (30, 40, 50)
-        cv2.putText(frame, f"WIRELESS STREAM: {stream_url}", (20, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 215, 255), 2)
+        cv2.putText(frame, f"WIRELESS STREAM: {sanitize_text(stream_url, max_len=60)}", (20, 240), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 215, 255), 2)
     else:
-        source_name = video_name
-        video_path = os.path.join(settings.MEDIA_ROOT, 'videos', video_name)
+        videos_dir = os.path.join(settings.MEDIA_ROOT, 'videos')
+        try:
+            video_path = validate_safe_path_in_dir(videos_dir, video_name, allowed_extensions=ALLOWED_VIDEO_EXTENSIONS)
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
         if not os.path.exists(video_path):
             return Response({'error': f'Video source {video_name} not found'}, status=404)
+        source_name = os.path.basename(video_path)
         cap = cv2.VideoCapture(video_path)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
-        ret, frame = cap.read()
-        cap.release()
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
+            ret, frame = cap.read()
+        finally:
+            cap.release()
         if not ret or frame is None:
             return Response({'error': 'End of video reached'}, status=400)
 
-    res = processor.process_video_frame(frame, frame_num)
-    
+    cfg = AISystemConfig.objects.first()
+    conf_thresh = cfg.confidence_threshold if cfg else 0.40
+    face_thresh = cfg.face_recognition_threshold if cfg else None
+    cooldown_secs = cfg.violation_cooldown_seconds if cfg else 60
+
+    enrolled = list(Worker.objects.filter(is_active=True, face_enrolled=True).prefetch_related('registered_faces'))
+    session_key = f"user:{request.user.id}:{camera.camera_id if camera else source_name}"
+
+    res = processor.process_video_frame(
+        frame,
+        frame_num=frame_num,
+        confidence_thresh=conf_thresh,
+        session_key=session_key,
+        enrolled_workers=enrolled,
+        face_threshold=face_thresh,
+    )
+
     _, buffer = cv2.imencode('.jpg', res['annotated_frame'])
     frame_b64 = base64.b64encode(buffer).decode('utf-8')
+
+    recorded_violations = []
+    if record_violations and res.get('violations'):
+        for v in res['violations']:
+            w_obj = Worker.objects.filter(pk=v.get('worker_pk')).first() if v.get('worker_pk') else None
+            v_type = v.get('type', 'Helmet Missing')
+            if v_type not in dict(Violation.VIOLATION_TYPES):
+                v_type = 'Fire Hazard' if 'Fire' in v_type or 'Smoke' in v_type else 'Helmet Missing'
+            vio_obj, created = _create_violation_with_cooldown(
+                violation_type=v_type,
+                severity=v.get('severity', 'High'),
+                worker=w_obj,
+                tracking_id=v.get('tracking_id'),
+                camera=camera,
+                source_file=camera.camera_id if camera else source_name,
+                source_type='Live CCTV Monitor',
+                confidence_score=v.get('confidence', 90.0),
+                description=v.get('detail', ''),
+                cooldown_seconds=cooldown_secs,
+            )
+            if created:
+                recorded_violations.append(vio_obj.violation_id)
 
     return Response({
         'frame_b64': f"data:image/jpeg;base64,{frame_b64}",
         'source_name': source_name,
+        'camera_location': camera.location_snapshot() if camera else None,
         'detections': res['detections'],
         'violations': res['violations'],
+        'recorded_violations': recorded_violations,
         'tracked_workers': res['tracked_workers'],
         'active_worker_count': res['active_worker_count'],
         'safety_score': res['safety_score'],
         'processing_fps': res['processing_fps'],
-        'processing_status': res['processing_status']
+        'processing_status': res['processing_status'],
     })
+
+
+analyze_video_frame.throttle_scope = 'ai_inference'
 
 
 # --- VIOLATION & ALERT VIEWS ---
 
 class ViolationViewSet(viewsets.ModelViewSet):
-    queryset = Violation.objects.all().order_by('-timestamp')
+    queryset = Violation.objects.select_related('worker', 'camera').all().order_by('-timestamp')
     serializer_class = ViolationSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAdminUser]
+
+    def list(self, request, *args, **kwargs):
+        qs = self.get_queryset()
+        for param, field in (
+            ('severity', 'severity'),
+            ('status', 'status'),
+            ('review_status', 'review_status'),
+            ('violation_type', 'violation_type'),
+            ('site_id', 'site_id'),
+            ('zone', 'zone'),
+            ('camera_id', 'camera_id_snapshot'),
+        ):
+            val = request.query_params.get(param)
+            if val and val != 'All':
+                qs = qs.filter(**{field: val})
+        worker_id = request.query_params.get('worker_id')
+        if worker_id:
+            qs = qs.filter(Q(worker__worker_id=worker_id) | Q(worker_id_snapshot=worker_id))
+        return _paginate_if_requested(request, qs, ViolationSerializer)
 
     @action(detail=True, methods=['post'])
     def resolve(self, request, pk=None):
         violation = self.get_object()
         violation.status = 'Resolved'
+        violation.review_status = 'Resolved'
         violation.resolved_at = timezone.now()
         violation.resolved_by = request.user.username
+        if request.data.get('review_notes'):
+            violation.review_notes = sanitize_text(request.data.get('review_notes'), max_len=500)
         violation.save()
-        return Response({'message': f'Violation {violation.violation_id} marked as resolved.'})
+        _invalidate_dashboard_cache()
+        return Response({'message': f'Violation {violation.violation_id} marked as resolved.', 'violation': ViolationSerializer(violation).data})
+
+    @action(detail=True, methods=['post'])
+    def review(self, request, pk=None):
+        """
+        Allows administrators to Confirm, Reject, or Resolve a violation AND
+        reassign or clear worker identity for uncertain/unidentified violations.
+        """
+        violation = self.get_object()
+        new_review_status = request.data.get('review_status', violation.review_status)
+        if new_review_status not in dict(Violation.REVIEW_STATUS_CHOICES):
+            return Response({'error': 'Invalid review_status.'}, status=400)
+
+        if 'worker_id' in request.data:
+            w_code = request.data.get('worker_id')
+            if not w_code or w_code == 'UNIDENTIFIED':
+                violation.worker = None
+                violation.worker_id_snapshot = 'UNIDENTIFIED'
+                violation.worker_name_snapshot = 'UNIDENTIFIED'
+                violation.employee_number_snapshot = ''
+            else:
+                worker = Worker.objects.filter(worker_id=w_code).first()
+                if not worker:
+                    return Response({'error': f"Worker '{w_code}' not found."}, status=404)
+                violation.worker = worker
+                violation.worker_id_snapshot = worker.worker_id
+                violation.worker_name_snapshot = worker.full_name
+                violation.employee_number_snapshot = worker.employee_number or worker.worker_id
+
+        violation.review_status = new_review_status
+        violation.status = 'Resolved' if new_review_status in ('Resolved', 'Rejected') else 'Pending'
+        violation.review_notes = sanitize_text(request.data.get('review_notes', violation.review_notes), max_len=500)
+        violation.resolved_by = request.user.username
+        if violation.status == 'Resolved':
+            violation.resolved_at = timezone.now()
+        violation.save()
+        _invalidate_dashboard_cache()
+        return Response(ViolationSerializer(violation).data)
+
 
 @api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
 def get_notifications(request):
-    notifications = Notification.objects.all().order_by('-created_at')[:20]
-    serializer = NotificationSerializer(notifications, many=True)
-    return Response(serializer.data)
+    notifications = Notification.objects.select_related('violation', 'violation__worker', 'violation__camera').all().order_by('-created_at')[:20]
+    return Response(NotificationSerializer(notifications, many=True).data)
 
 
 # --- DASHBOARD & ANALYTICS VIEWS ---
 
 @api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
 def dashboard_stats(request):
+    site_filter = request.query_params.get('site_id', 'all')
+    cache_key = f"dashboard_stats:{site_filter}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return Response(cached)
+
     total_workers = Worker.objects.count()
-    today = date.today()
-    
+    active_workers = Worker.objects.filter(is_active=True).count()
+    enrolled_workers = Worker.objects.filter(face_enrolled=True).count()
+    today = timezone.localdate()
+
     attendances_today = Attendance.objects.filter(date=today)
     active_shifts = attendances_today.filter(status='Present').count()
     completed_shifts = attendances_today.filter(status='Completed').count()
     workers_on_site = active_shifts
 
-    total_violations = Violation.objects.count()
-    pending_violations = Violation.objects.filter(status='Pending').count()
+    vio_qs = Violation.objects.select_related('worker', 'camera')
+    if site_filter != 'all':
+        vio_qs = vio_qs.filter(site_id=site_filter)
+
+    total_violations = vio_qs.count()
+    pending_violations = vio_qs.filter(status='Pending').count()
 
     ai_status = processor.get_system_status()
 
-    # Calculate Site Safety Score based on worker scores and active violations
     if total_workers > 0:
-        avg_score = Worker.objects.aggregate(models.Avg('safety_score'))['safety_score__avg']
+        avg_score = Worker.objects.aggregate(avg=Avg('safety_score'))['avg']
         site_safety_score = round(avg_score, 1) if avg_score is not None else 100.0
     else:
         site_safety_score = 100.0
@@ -456,13 +1151,16 @@ def dashboard_stats(request):
     if pending_violations > 0:
         site_safety_score = max(50.0, round(site_safety_score - (pending_violations * 2.5), 1))
 
-    # Real violation breakdowns from database
-    h_count = Violation.objects.filter(violation_type='Helmet Missing').count()
-    v_count = Violation.objects.filter(violation_type='Safety Vest Missing').count()
-    g_count = Violation.objects.filter(violation_type='Gloves Missing').count()
-    b_count = Violation.objects.filter(violation_type='Boots Missing').count()
-    f_count = Violation.objects.filter(violation_type='Fire Hazard').count()
-    r_count = Violation.objects.filter(violation_type='Restricted Area').count()
+    # Real database category counts
+    type_counts = dict(
+        vio_qs.values('violation_type').annotate(c=Count('id')).values_list('violation_type', 'c')
+    )
+    h_count = type_counts.get('Helmet Missing', 0)
+    v_count = type_counts.get('Safety Vest Missing', 0)
+    g_count = type_counts.get('Gloves Missing', 0)
+    b_count = type_counts.get('Boots Missing', 0)
+    f_count = type_counts.get('Fire Hazard', 0)
+    r_count = type_counts.get('Restricted Area', 0) + type_counts.get('Unrecognized Intruder', 0)
 
     compliance_pie = {
         'labels': ['Helmet Compliant', 'Vest Compliant', 'Gloves Compliant', 'Boots Compliant', 'Violations'],
@@ -471,24 +1169,72 @@ def dashboard_stats(request):
             max(0, total_workers - v_count),
             max(0, total_workers - g_count),
             max(0, total_workers - b_count),
-            total_violations
-        ]
+            total_violations,
+        ],
     }
 
     violations_bar = {
-        'labels': ['Helmet Missing', 'Vest Missing', 'Gloves Missing', 'Boots Missing', 'Fire Risk', 'Restricted Area'],
-        'data': [h_count, v_count, g_count, b_count, f_count, r_count]
+        'labels': ['Helmet Missing', 'Vest Missing', 'Gloves Missing', 'Boots Missing', 'Fire Risk', 'Restricted / Intruder'],
+        'data': [h_count, v_count, g_count, b_count, f_count, r_count],
     }
+
+    # Real hourly check-in distribution for today
+    hour_buckets = [6, 8, 10, 12, 14, 16, 18, 20]
+    hourly_counts = [0] * len(hour_buckets)
+    for att in attendances_today.only('entry_time', 'exit_time'):
+        if att.entry_time:
+            hr = timezone.localtime(att.entry_time).hour
+            for idx, b_hr in enumerate(hour_buckets):
+                if att.exit_time:
+                    exit_hr = timezone.localtime(att.exit_time).hour
+                    if b_hr >= hr and b_hr <= exit_hr:
+                        hourly_counts[idx] += 1
+                elif b_hr >= hr:
+                    hourly_counts[idx] += 1
 
     hourly_trend = {
-        'labels': ['06:00', '08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00'],
-        'data': [0, active_shifts, active_shifts + 1, active_shifts, completed_shifts, completed_shifts, 1, 0]
+        'labels': [f"{h:02d}:00" for h in hour_buckets],
+        'data': hourly_counts,
     }
 
-    recent_alerts = ViolationSerializer(Violation.objects.all()[:5], many=True).data
+    # Site & Zone breakdowns from DB
+    site_rows = list(
+        vio_qs.exclude(site_id='').values('site_id').annotate(count=Count('id')).order_by('-count')[:6]
+    )
+    zone_rows = list(
+        vio_qs.exclude(zone='').values('zone').annotate(count=Count('id')).order_by('-count')[:6]
+    )
 
-    return Response({
+    # Last 7 days daily violation trend from DB
+    seven_days_ago = timezone.now() - timedelta(days=6)
+    daily_map = {
+        row['day'].strftime('%Y-%m-%d'): row['count']
+        for row in vio_qs.filter(timestamp__gte=seven_days_ago)
+        .annotate(day=TruncDate('timestamp'))
+        .values('day')
+        .annotate(count=Count('id'))
+        if row['day']
+    }
+    daily_labels = [(today - timedelta(days=offset)).strftime('%Y-%m-%d') for offset in range(6, -1, -1)]
+    daily_trend = {
+        'labels': daily_labels,
+        'data': [daily_map.get(d, 0) for d in daily_labels],
+    }
+
+    # Top workers with repeated violations
+    repeat_offenders = list(
+        vio_qs.filter(worker__isnull=False)
+        .values('worker__worker_id', 'worker__full_name')
+        .annotate(violation_count=Count('id'))
+        .order_by('-violation_count')[:5]
+    )
+
+    recent_alerts = ViolationSerializer(vio_qs[:8], many=True).data
+
+    payload = {
         'total_workers': total_workers,
+        'active_workers': active_workers,
+        'enrolled_workers': enrolled_workers,
         'workers_on_site': workers_on_site,
         'active_shifts': active_shifts,
         'completed_shifts': completed_shifts,
@@ -500,61 +1246,148 @@ def dashboard_stats(request):
             'compliance_pie': compliance_pie,
             'violations_bar': violations_bar,
             'hourly_trend': hourly_trend,
+            'daily_trend': daily_trend,
+            'site_breakdown': {
+                'labels': [r['site_id'] for r in site_rows],
+                'data': [r['count'] for r in site_rows],
+            },
+            'zone_breakdown': {
+                'labels': [r['zone'] for r in zone_rows],
+                'data': [r['count'] for r in zone_rows],
+            },
         },
-        'recent_alerts': recent_alerts
-    })
+        'repeat_offenders': [
+            {
+                'worker_id': r['worker__worker_id'],
+                'full_name': r['worker__full_name'],
+                'violations': r['violation_count'],
+            }
+            for r in repeat_offenders
+        ],
+        'recent_alerts': recent_alerts,
+    }
+    cache.set(cache_key, payload, timeout=10)
+    return Response(payload)
 
 
 # --- REPORTS GENERATION & EXPORT VIEWS ---
 
+def _write_pdf_report(filepath, title, headers, records):
+    """Uses ReportLab when installed, with a valid minimal PDF fallback otherwise."""
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import landscape, letter
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+        from reportlab.lib.styles import getSampleStyleSheet
+
+        doc = SimpleDocTemplate(filepath, pagesize=landscape(letter))
+        styles = getSampleStyleSheet()
+        elements = [
+            Paragraph(f"SafeVision Compliance Report: {title}", styles['Title']),
+            Paragraph(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Records: {len(records)}", styles['Normal']),
+            Spacer(1, 12),
+        ]
+        table_data = [headers] + [[str(c) for c in row] for row in records]
+        t = Table(table_data, repeatRows=1)
+        t.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0f172a')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 8),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f1f5f9')]),
+        ]))
+        elements.append(t)
+        doc.build(elements)
+    except ImportError:
+        lines = [
+            f"SafeVision Compliance Report: {title}",
+            f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Total Audit Records: {len(records)}",
+            " | ".join(headers),
+            "-" * 90,
+        ] + [" | ".join(str(val) for val in row) for row in records]
+        content_stream = "BT /F1 10 Tf 40 760 Td 14 TL " + " ".join(
+            f"({line.replace('(', '[').replace(')', ']')[:110]}) Tj T*" for line in lines[:48]
+        ) + " ET"
+        pdf_bytes = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n"
+            + f"4 0 obj << /Length {len(content_stream)} >> stream\n{content_stream}\nendstream endobj\n".encode('latin-1', errors='replace')
+            + b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj\n"
+            b"xref\n0 6\n0000000000 65535 f \ntrailer << /Size 6 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n"
+        )
+        with open(filepath, 'wb') as f:
+            f.write(pdf_bytes)
+
+
 @api_view(['POST', 'GET'])
-@permission_classes([permissions.IsAuthenticated])
+@permission_classes([permissions.IsAdminUser])
 def generate_report(request):
     if request.method == 'GET':
         reports = SystemReport.objects.all().order_by('-generated_at')
-        return Response(SystemReportSerializer(reports, many=True).data)
+        return _paginate_if_requested(request, reports, SystemReportSerializer)
 
+    valid_types = {k for k, _ in SystemReport.REPORT_TYPES}
     report_type = request.data.get('report_type', 'daily_attendance')
-    file_format = request.data.get('file_format', 'csv').lower()
-    if file_format not in ['csv', 'xlsx', 'pdf']:
+    if report_type not in valid_types:
+        return Response({'error': 'Invalid report_type.'}, status=400)
+
+    file_format = str(request.data.get('file_format', 'csv')).lower()
+    if file_format not in ('csv', 'xlsx', 'pdf'):
         file_format = 'csv'
 
-    filename = f"report_{report_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{file_format}"
+    filename = f"report_{report_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.{file_format}"
     filepath = os.path.join(settings.MEDIA_ROOT, 'reports', filename)
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
 
     if report_type == 'daily_attendance':
-        headers = ['Worker ID', 'Name', 'Date', 'Entry Time', 'Exit Time', 'Total Hours', 'Status']
-        records = []
-        for att in Attendance.objects.all():
-            records.append([
-                att.worker.worker_id, att.worker.full_name, str(att.date),
+        headers = ['Worker ID', 'Employee No', 'Name', 'Date', 'Entry Time', 'Exit Time', 'Entry Cam', 'Exit Cam', 'Total Hours', 'Status']
+        records = [
+            [
+                att.worker.worker_id,
+                att.employee_number_snapshot or att.worker.employee_number or att.worker.worker_id,
+                att.worker_name_snapshot or att.worker.full_name,
+                str(att.date),
                 att.entry_time.strftime('%H:%M:%S') if att.entry_time else 'N/A',
                 att.exit_time.strftime('%H:%M:%S') if att.exit_time else 'N/A',
-                att.total_hours, att.status
-            ])
+                att.entry_camera_id_snapshot or '-',
+                att.exit_camera_id_snapshot or '-',
+                att.total_hours,
+                att.status,
+            ]
+            for att in Attendance.objects.select_related('worker').all()
+        ]
     elif report_type == 'worker_activity':
-        headers = ['Worker ID', 'Name', 'Role', 'Department', 'Safety Score', 'Status']
-        records = []
-        for w in Worker.objects.all():
-            records.append([
-                w.worker_id, w.full_name, w.role, w.department, w.safety_score,
-                'Active' if w.is_active else 'Inactive'
-            ])
-    else:  # violations_export, weekly_summary, monthly_compliance
-        headers = ['Violation ID', 'Worker Name', 'Type', 'Severity', 'Source', 'Timestamp', 'Status']
-        records = []
-        for vio in Violation.objects.all():
-            records.append([
+        headers = ['Worker ID', 'Employee No', 'Name', 'Role', 'Department', 'Face Enrolled', 'Safety Score', 'Status']
+        records = [
+            [
+                w.worker_id, w.employee_number or w.worker_id, w.full_name,
+                w.role, w.department, 'Yes' if w.face_enrolled else 'No',
+                w.safety_score, 'Active' if w.is_active else 'Inactive',
+            ]
+            for w in Worker.objects.all()
+        ]
+    else:
+        headers = ['Violation ID', 'Worker Name', 'Type', 'Severity', 'Site', 'Zone', 'Camera', 'Confidence', 'Timestamp', 'Review Status']
+        records = [
+            [
                 vio.violation_id,
-                vio.worker.full_name if vio.worker else 'Unidentified',
-                vio.violation_type, vio.severity, vio.source_file,
+                vio.worker.full_name if vio.worker else vio.worker_name_snapshot or 'UNIDENTIFIED',
+                vio.violation_type,
+                vio.severity,
+                vio.site_id or '-',
+                vio.zone or '-',
+                vio.camera_id_snapshot or vio.source_file,
+                f"{vio.confidence_score}%",
                 vio.timestamp.strftime('%Y-%m-%d %H:%M:%S') if vio.timestamp else 'N/A',
-                vio.status
-            ])
+                vio.review_status,
+            ]
+            for vio in Violation.objects.select_related('worker', 'camera').all()
+        ]
 
     record_count = len(records)
-
     if file_format == 'csv':
         with open(filepath, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
@@ -564,25 +1397,18 @@ def generate_report(request):
         import pandas as pd
         df = pd.DataFrame(records, columns=headers)
         df.to_excel(filepath, index=False, engine='openpyxl')
-    else:  # pdf / structured document export
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(f"SafeVision Compliance Report: {report_type.replace('_', ' ').title()}\n")
-            f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(f"Total Audit Records: {record_count}\n\n")
-            f.write("\t".join(headers) + "\n")
-            f.write("-" * 90 + "\n")
-            for row in records:
-                f.write("\t".join([str(val) for val in row]) + "\n")
+    else:
+        _write_pdf_report(filepath, report_type.replace('_', ' ').title(), headers, records)
 
     report_obj = SystemReport.objects.create(
         report_type=report_type,
         file_format=file_format,
         file_path=f"{settings.MEDIA_URL}reports/{filename}",
-        record_count=record_count
+        record_count=record_count,
     )
 
     return Response({
         'message': f'Report generated successfully: {filename}',
         'report': SystemReportSerializer(report_obj).data,
-        'download_url': report_obj.file_path
+        'download_url': report_obj.file_path,
     })

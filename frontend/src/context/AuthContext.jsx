@@ -22,7 +22,7 @@ export const AuthProvider = ({ children }) => {
       setUser(response.data);
     } catch (err) {
       console.error('Failed to fetch admin profile:', err);
-      logout();
+      logout(false);
     } finally {
       setLoading(false);
     }
@@ -38,7 +38,15 @@ export const AuthProvider = ({ children }) => {
     return response.data;
   };
 
-  const logout = () => {
+  const logout = async (notifyServer = true) => {
+    const refresh = localStorage.getItem('refreshToken');
+    if (notifyServer && refresh) {
+      try {
+        await api.post('/auth/logout/', { refresh });
+      } catch {
+        // Ignore network errors during logout cleanup
+      }
+    }
     localStorage.removeItem('token');
     localStorage.removeItem('refreshToken');
     setToken(null);

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { UserCheck, Camera, Clock, CheckCircle2, Activity, Filter, ShieldAlert, Users, TrendingUp } from 'lucide-react';
+import { Camera, Clock, CheckCircle2, Activity, Users, TrendingUp, Calendar } from 'lucide-react';
 import api from '../services/api';
 import WebcamAttendanceModal from '../components/Attendance/WebcamAttendanceModal';
 
@@ -7,17 +7,20 @@ export default function AttendancePage() {
   const [attendances, setAttendances] = useState([]);
   const [loading, setLoading] = useState(true);
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [scanType, setScanType] = useState('entry'); // 'entry' or 'exit'
+  const [scanType, setScanType] = useState('entry');
   const [filterStatus, setFilterStatus] = useState('ALL');
+  const [dateFilter, setDateFilter] = useState('');
 
   useEffect(() => {
     fetchAttendance();
-  }, []);
+  }, [dateFilter]);
 
   const fetchAttendance = async () => {
     try {
-      const res = await api.get('/attendance/');
-      setAttendances(res.data);
+      const params = {};
+      if (dateFilter) params.date = dateFilter;
+      const res = await api.get('/attendance/', { params });
+      setAttendances(Array.isArray(res.data) ? res.data : (res.data?.results || []));
     } catch (e) {
       console.error('Failed to fetch attendance logs:', e);
     } finally {
@@ -30,16 +33,12 @@ export default function AttendancePage() {
     setScannerOpen(true);
   };
 
-  const handleSuccess = () => {
-    fetchAttendance();
-  };
-
-  const activeOnSite = attendances.filter(a => a.status === 'Present').length;
-  const completedShifts = attendances.filter(a => a.status === 'Completed').length;
+  const activeOnSite = attendances.filter((a) => a.status === 'Present').length;
+  const completedShifts = attendances.filter((a) => a.status === 'Completed').length;
   const totalCount = attendances.length;
-  const onTimePercentage = totalCount > 0 ? Math.round((activeOnSite + completedShifts) / (totalCount || 1) * 100) : 98;
+  const completionRatio = totalCount > 0 ? Math.round(((activeOnSite + completedShifts) / totalCount) * 100) : 0;
 
-  const filteredLogs = attendances.filter(a => {
+  const filteredLogs = attendances.filter((a) => {
     if (filterStatus === 'PRESENT') return a.status === 'Present';
     if (filterStatus === 'COMPLETED') return a.status === 'Completed';
     return true;
@@ -47,16 +46,15 @@ export default function AttendancePage() {
 
   return (
     <div className="page-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-      {/* Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div className="sv-page-header">
         <div>
-          <h1 style={{ fontSize: '1.8rem', fontWeight: 800 }}>Biometric Face Attendance Engine</h1>
+          <h1 style={{ fontSize: 'clamp(1.35rem, 2.5vw, 1.8rem)', fontWeight: 800 }}>Biometric Face Attendance Engine</h1>
           <p style={{ color: 'var(--text-dark-secondary)', fontSize: '0.9rem' }}>
-            High-precision ArcFace facial biometric check-in/check-out with shift duration tracking & intruder detection.
+            Gate-enforced ArcFace check-in/check-out with worker identity verification, shift duration, and camera audit trails.
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '1rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem' }}>
           <button onClick={() => handleOpenScanner('entry')} className="btn-primary">
             <Camera size={18} /> Face Check-In (Entry)
           </button>
@@ -66,121 +64,116 @@ export default function AttendancePage() {
         </div>
       </div>
 
-      {/* Real-world Attendance Analytics Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1.25rem' }}>
+      {/* Real Database Attendance Metrics */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '1rem' }}>
         <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '18px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-muted)', fontWeight: 600 }}>Active Workers On-Site</span>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-muted)', fontWeight: 600 }}>Active Shifts</span>
             <Users size={18} color="var(--cyan-primary)" />
           </div>
-          <p style={{ fontSize: '1.8rem', fontWeight: 800, marginTop: '8px', color: 'var(--cyan-primary)' }}>{activeOnSite || 3}</p>
-          <span style={{ fontSize: '0.75rem', color: 'var(--emerald-primary)', fontWeight: 600 }}>Shift in progress</span>
+          <p style={{ fontSize: '1.8rem', fontWeight: 800, marginTop: '8px', color: 'var(--cyan-primary)' }}>{activeOnSite}</p>
+          <span style={{ fontSize: '0.75rem', color: 'var(--emerald-primary)', fontWeight: 600 }}>Currently checked-in</span>
         </div>
 
         <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '18px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-muted)', fontWeight: 600 }}>Completed Shifts Today</span>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-muted)', fontWeight: 600 }}>Completed Shifts</span>
             <CheckCircle2 size={18} color="var(--emerald-primary)" />
           </div>
-          <p style={{ fontSize: '1.8rem', fontWeight: 800, marginTop: '8px', color: 'var(--emerald-primary)' }}>{completedShifts || 2}</p>
-          <span style={{ fontSize: '0.75rem', color: 'var(--text-dark-secondary)' }}>Checked out with duration</span>
+          <p style={{ fontSize: '1.8rem', fontWeight: 800, marginTop: '8px', color: 'var(--emerald-primary)' }}>{completedShifts}</p>
+          <span style={{ fontSize: '0.75rem', color: 'var(--text-dark-secondary)' }}>Logged entry & exit</span>
         </div>
 
         <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '18px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-muted)', fontWeight: 600 }}>Shift Arrival Accuracy</span>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-muted)', fontWeight: 600 }}>Recorded Sessions</span>
             <TrendingUp size={18} color="var(--amber-primary)" />
           </div>
-          <p style={{ fontSize: '1.8rem', fontWeight: 800, marginTop: '8px', color: 'var(--amber-primary)' }}>{onTimePercentage}%</p>
-          <span style={{ fontSize: '0.75rem', color: 'var(--emerald-primary)', fontWeight: 600 }}>High compliance</span>
-        </div>
-
-        <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '18px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-muted)', fontWeight: 600 }}>Intruder Security Flags</span>
-            <ShieldAlert size={18} color="var(--rose-primary)" />
-          </div>
-          <p style={{ fontSize: '1.8rem', fontWeight: 800, marginTop: '8px', color: 'var(--rose-primary)' }}>0 Flags</p>
-          <span style={{ fontSize: '0.75rem', color: 'var(--text-dark-secondary)' }}>All faces verified</span>
+          <p style={{ fontSize: '1.8rem', fontWeight: 800, marginTop: '8px', color: 'var(--amber-primary)' }}>{totalCount}</p>
+          <span style={{ fontSize: '0.75rem', color: 'var(--emerald-primary)', fontWeight: 600 }}>{completionRatio}% verified rate</span>
         </div>
       </div>
 
       {/* Attendance History Table */}
-      <div className="glass-panel" style={{ padding: '1.5rem', borderRadius: '20px', overflowX: 'auto' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
-          <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>Daily Shift Attendance Logs</h3>
-          
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <button
-              onClick={() => setFilterStatus('ALL')}
-              className={filterStatus === 'ALL' ? 'btn-primary' : 'btn-secondary'}
-              style={{ padding: '6px 14px', fontSize: '0.8rem' }}
-            >
-              All Records
-            </button>
-            <button
-              onClick={() => setFilterStatus('PRESENT')}
-              className={filterStatus === 'PRESENT' ? 'btn-primary' : 'btn-secondary'}
-              style={{ padding: '6px 14px', fontSize: '0.8rem' }}
-            >
-              Active Shifts
-            </button>
-            <button
-              onClick={() => setFilterStatus('COMPLETED')}
-              className={filterStatus === 'COMPLETED' ? 'btn-primary' : 'btn-secondary'}
-              style={{ padding: '6px 14px', fontSize: '0.8rem' }}
-            >
-              Completed
-            </button>
+      <div className="glass-panel" style={{ padding: 'clamp(1rem, 2.5vw, 1.5rem)', borderRadius: '20px', overflowX: 'auto' }}>
+        <div className="sv-page-header" style={{ marginBottom: '1.25rem' }}>
+          <h3 style={{ fontSize: '1.1rem', fontWeight: 700 }}>Shift Attendance Logs</h3>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <Calendar size={15} color="var(--text-dark-muted)" />
+              <input
+                type="date"
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value)}
+                className="input-field"
+                style={{ width: '155px', padding: '6px 10px', minHeight: '36px', fontSize: '0.8rem' }}
+              />
+              {dateFilter && (
+                <button onClick={() => setDateFilter('')} className="btn-secondary" style={{ padding: '4px 10px', minHeight: '34px', fontSize: '0.75rem' }}>
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {['ALL', 'PRESENT', 'COMPLETED'].map((st) => (
+              <button
+                key={st}
+                onClick={() => setFilterStatus(st)}
+                className={filterStatus === st ? 'btn-primary' : 'btn-secondary'}
+                style={{ padding: '6px 12px', minHeight: '36px', fontSize: '0.8rem' }}
+              >
+                {st === 'ALL' ? 'All Records' : (st === 'PRESENT' ? 'Active' : 'Completed')}
+              </button>
+            ))}
           </div>
         </div>
 
         {loading ? (
           <div style={{ padding: '3rem', textAlign: 'center' }}><Activity className="animate-spin" size={32} color="var(--cyan-primary)" /></div>
         ) : (
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
+          <table style={{ width: '100%', minWidth: '780px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
             <thead>
               <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
                 <th style={{ padding: '12px' }}>Worker ID</th>
                 <th style={{ padding: '12px' }}>Worker Name</th>
                 <th style={{ padding: '12px' }}>Date</th>
-                <th style={{ padding: '12px' }}>Entry Time</th>
-                <th style={{ padding: '12px' }}>Exit Time</th>
+                <th style={{ padding: '12px' }}>Entry Time / Gate</th>
+                <th style={{ padding: '12px' }}>Exit Time / Gate</th>
                 <th style={{ padding: '12px' }}>Working Hours</th>
-                <th style={{ padding: '12px' }}>Arrival Status</th>
                 <th style={{ padding: '12px' }}>Shift Status</th>
               </tr>
             </thead>
             <tbody>
               {filteredLogs.length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
-                    No attendance records logged for today yet. Use the Face Check-In button to record entry.
+                  <td colSpan={7} style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
+                    No attendance records match the current filter.
                   </td>
                 </tr>
               ) : (
                 filteredLogs.map((att) => (
                   <tr key={att.id} style={{ borderBottom: '1px solid var(--border-dark)' }}>
-                    <td style={{ padding: '14px 12px', fontFamily: 'var(--font-mono)', fontWeight: 700, color: 'var(--cyan-primary)' }}>
-                      {att.worker_detail?.worker_id || 'W-001'}
+                    <td style={{ padding: '12px', fontFamily: 'var(--font-mono)', fontWeight: 700, color: 'var(--cyan-primary)' }}>
+                      {att.worker_detail?.worker_id || '-'}
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-dark-muted)' }}>{att.employee_number_snapshot || ''}</div>
                     </td>
-                    <td style={{ padding: '14px 12px', fontWeight: 600 }}>
-                      {att.worker_detail?.full_name || 'Worker'}
+                    <td style={{ padding: '12px', fontWeight: 600 }}>
+                      {att.worker_detail?.full_name || att.worker_name_snapshot || 'Worker'}
                     </td>
-                    <td style={{ padding: '14px 12px', color: 'var(--text-dark-secondary)' }}>{att.date}</td>
-                    <td style={{ padding: '14px 12px', fontFamily: 'var(--font-mono)', color: 'var(--emerald-primary)', fontWeight: 600 }}>
+                    <td style={{ padding: '12px', color: 'var(--text-dark-secondary)' }}>{att.date}</td>
+                    <td style={{ padding: '12px', fontFamily: 'var(--font-mono)', color: 'var(--emerald-primary)', fontWeight: 600 }}>
                       {att.entry_time ? new Date(att.entry_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'}
+                      {att.entry_camera_id_snapshot ? <div style={{ fontSize: '0.7rem', color: 'var(--text-dark-muted)' }}>{att.entry_camera_id_snapshot}</div> : null}
                     </td>
-                    <td style={{ padding: '14px 12px', fontFamily: 'var(--font-mono)', color: 'var(--amber-primary)', fontWeight: 600 }}>
+                    <td style={{ padding: '12px', fontFamily: 'var(--font-mono)', color: 'var(--amber-primary)', fontWeight: 600 }}>
                       {att.exit_time ? new Date(att.exit_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'}
+                      {att.exit_camera_id_snapshot ? <div style={{ fontSize: '0.7rem', color: 'var(--text-dark-muted)' }}>{att.exit_camera_id_snapshot}</div> : null}
                     </td>
-                    <td style={{ padding: '14px 12px', fontWeight: 700 }}>
+                    <td style={{ padding: '12px', fontWeight: 700 }}>
                       {att.total_hours ? `${att.total_hours} hrs` : 'In Shift'}
                     </td>
-                    <td style={{ padding: '14px 12px' }}>
-                      <span className="badge badge-emerald" style={{ fontSize: '0.75rem' }}>On-Time</span>
-                    </td>
-                    <td style={{ padding: '14px 12px' }}>
+                    <td style={{ padding: '12px' }}>
                       <span className={`badge ${att.status === 'Completed' ? 'badge-emerald' : 'badge-cyan'}`}>
                         {att.status}
                       </span>
@@ -193,14 +186,12 @@ export default function AttendancePage() {
         )}
       </div>
 
-      {/* Biometric Webcam Scanner Modal */}
       <WebcamAttendanceModal
         isOpen={scannerOpen}
         onClose={() => setScannerOpen(false)}
         type={scanType}
-        onSuccess={handleSuccess}
+        onSuccess={fetchAttendance}
       />
     </div>
   );
 }
-
