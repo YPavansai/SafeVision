@@ -192,10 +192,12 @@ class WorkerSerializer(serializers.ModelSerializer):
             return None
         return {
             'assignment_id': active.id,
+            'construction_site': active.construction_site_id,
             'site_pk': active.construction_site_id,
             'site_id': active.construction_site.site_id,
             'site_code': active.construction_site.site_code,
             'site_name': active.construction_site.site_name,
+            'assigned_role': active.assigned_role,
             'start_date': str(active.start_date),
             'status': active.status,
         }

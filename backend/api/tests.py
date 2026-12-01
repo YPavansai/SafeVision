@@ -1557,13 +1557,11 @@ class MultiSiteComplianceEndToEndTestCase(TestCase):
 
         # Violation on YY-SITE via _create_violation_with_cooldown verifies configurable severity rule
         from api.views import _create_violation_with_cooldown
-        v_yy = _create_violation_with_cooldown(
+        v_yy, _ = _create_violation_with_cooldown(
             violation_type='Missing Vest',
-            missing_ppe='Safety Vest',
-            confidence=89.2,
+            confidence_score=89.2,
             severity='Medium',
             worker=w2,
-            site_id='YY-SITE',
             construction_site=yy_site_obj,
             zone='South Gate',
             source_file='Laptop Webcam',
@@ -1584,7 +1582,7 @@ class MultiSiteComplianceEndToEndTestCase(TestCase):
             'site_id': 'XX-SITE',
         }, content_type='application/json', **self.auth)
         self.assertEqual(rep_csv.status_code, 200)
-        csv_rel = rep_csv.json()['file_path'].replace('/media/', '')
+        csv_rel = rep_csv.json()['download_url'].replace('/media/', '')
         csv_abs = os.path.join(settings.MEDIA_ROOT, csv_rel)
         self.assertTrue(os.path.exists(csv_abs))
         with open(csv_abs, 'r', encoding='utf-8') as f:
@@ -1601,12 +1599,12 @@ class MultiSiteComplianceEndToEndTestCase(TestCase):
             'site_id': 'XX-SITE',
         }, content_type='application/json', **self.auth)
         self.assertEqual(rep_xlsx.status_code, 200)
-        xlsx_rel = rep_xlsx.json()['file_path'].replace('/media/', '')
+        xlsx_rel = rep_xlsx.json()['download_url'].replace('/media/', '')
         xlsx_abs = os.path.join(settings.MEDIA_ROOT, xlsx_rel)
         self.assertTrue(os.path.exists(xlsx_abs))
         wb = openpyxl.load_workbook(xlsx_abs)
-        ws = wb.active
-        sheet_vals = ' '.join(str(c) for row in ws.iter_rows(values_only=True) for c in row if c is not None)
+        ws_records = wb['Records']
+        sheet_vals = ' '.join(str(c) for row in ws_records.iter_rows(values_only=True) for c in row if c is not None)
         self.assertIn('VIO-XX-1', sheet_vals)
         self.assertNotIn(v_yy.violation_id, sheet_vals)
 
@@ -1617,7 +1615,7 @@ class MultiSiteComplianceEndToEndTestCase(TestCase):
             'site_id': 'XX-SITE',
         }, content_type='application/json', **self.auth)
         self.assertEqual(rep_pdf.status_code, 200)
-        pdf_rel = rep_pdf.json()['file_path'].replace('/media/', '')
+        pdf_rel = rep_pdf.json()['download_url'].replace('/media/', '')
         pdf_abs = os.path.join(settings.MEDIA_ROOT, pdf_rel)
         self.assertTrue(os.path.exists(pdf_abs))
         with open(pdf_abs, 'rb') as pf:
@@ -1719,9 +1717,9 @@ class MultiSiteComplianceEndToEndTestCase(TestCase):
         hist = self.client.get('/api/assignments/worker-history/?worker_id=TR-W1', **self.auth)
         self.assertEqual(hist.status_code, 200)
         hdata = hist.json()
-        self.assertEqual(hdata['current_assignment']['site_id'], 'TR-B')
+        self.assertEqual(hdata['current_assignment']['site_id_code'], 'TR-B')
         self.assertEqual(len(hdata['previous_assignments']), 1)
-        self.assertEqual(hdata['previous_assignments'][0]['site_id'], 'TR-A')
+        self.assertEqual(hdata['previous_assignments'][0]['site_id_code'], 'TR-A')
         self.assertEqual(hdata['attendances'][0]['site_id_snapshot'], 'TR-A')
         self.assertEqual(hdata['violations'][0]['site_id'], 'TR-A')
 
@@ -1735,8 +1733,9 @@ class MultiSiteComplianceEndToEndTestCase(TestCase):
         # Analytics & Dashboard stats endpoints return valid multi-site breakdowns
         ana = self.client.get('/api/analytics/sites/', **self.auth)
         self.assertEqual(ana.status_code, 200)
-        self.assertIn('site_comparison_matrix', ana.json())
+        self.assertIn('comparison_matrix', ana.json())
         self.assertIn('charts', ana.json())
+        self.assertEqual(ana.json()['summary']['compliance_percentage'], 50.0)
 
         dash = self.client.get('/api/dashboard/stats/?site_id=TR-A', **self.auth)
         self.assertEqual(dash.status_code, 200)

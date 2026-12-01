@@ -108,7 +108,10 @@ export default function ReportsPage() {
 
       const res = await api.post('/reports/', payload);
       await fetchReports();
-      setGeneratedBanner(res.data);
+      setGeneratedBanner({
+        ...(res.data?.report || res.data || {}),
+        download_url: res.data?.download_url || res.data?.report?.file_path || res.data?.file_path,
+      });
     } catch (err) {
       alert('Failed to generate report: ' + (err.response?.data?.error || err.message));
     } finally {

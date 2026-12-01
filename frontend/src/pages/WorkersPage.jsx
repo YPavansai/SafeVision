@@ -959,7 +959,7 @@ export default function WorkersPage() {
                 {workerHistoryData?.current_assignment ? (
                   <div style={{ padding: '12px', borderRadius: '10px', background: 'rgba(6, 182, 212, 0.1)', border: '1px solid rgba(6, 182, 212, 0.3)' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong>{workerHistoryData.current_assignment.site_name} ({workerHistoryData.current_assignment.site_id})</strong>
+                      <strong>{workerHistoryData.current_assignment.site_name} ({workerHistoryData.current_assignment.site_id_code || workerHistoryData.current_assignment.site_id})</strong>
                       <span className="badge badge-emerald">Current Assignment</span>
                     </div>
                     <div style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '4px' }}>
@@ -972,7 +972,7 @@ export default function WorkersPage() {
                 {(workerHistoryData?.previous_assignments || []).map((pa) => (
                   <div key={pa.id} style={{ padding: '10px 12px', borderRadius: '10px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-dark)' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong>{pa.site_name} ({pa.site_id})</strong>
+                      <strong>{pa.site_name} ({pa.site_id_code || pa.site_id})</strong>
                       <span className="badge badge-amber">{pa.status}</span>
                     </div>
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-dark-muted)', marginTop: '3px' }}>
