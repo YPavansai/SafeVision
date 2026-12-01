@@ -762,8 +762,16 @@ class WorkerViewSet(viewsets.ModelViewSet):
                 return Response({'error': str(exc)}, status=400)
 
         if not decoded_samples:
+            face_logger.warning(
+                "REGISTRATION_FACE_PIPELINE worker_id=%s face_capture_status=failed(no_samples) "
+                "face_detection_status=skipped embedding_generation_status=skipped "
+                "embedding_dimensions=0 embedding_storage_status=not_stored",
+                worker.worker_id,
+            )
             return Response({'error': 'At least one photo or camera frame is required for face registration'}, status=400)
 
+        face_capture_status = f"captured ({len(decoded_samples)} sample(s))"
+        detected_count = 0
         accepted_faces = []
         rejected_reasons = []
         primary_error_code = None
@@ -782,6 +790,7 @@ class WorkerViewSet(viewsets.ModelViewSet):
                 face_logger.warning("Enrollment rejected worker=%s sample=%s code=%s detail=%s", worker.worker_id, label, err_code, details.get('error_detail'))
                 continue
 
+            detected_count += 1
             q = details['quality']
             if not q.get('is_sharp', False) and q.get('blur_score', 0) < 6.0:
                 primary_error_code = primary_error_code or 'FACE_NOT_DETECTED'
@@ -799,8 +808,11 @@ class WorkerViewSet(viewsets.ModelViewSet):
             )
             if dup_worker is not None:
                 face_logger.warning(
-                    "Enrollment biometric duplicate conflict: target=%s matched existing=%s score=%.1f%%",
-                    worker.worker_id, dup_worker.worker_id, dup_score,
+                    "REGISTRATION_FACE_PIPELINE worker_id=%s face_capture_status=%s "
+                    "face_detection_status=detected(%d/%d) embedding_generation_status=generated "
+                    "embedding_dimensions=%d embedding_storage_status=rejected(duplicate_conflict_with=%s)",
+                    worker.worker_id, face_capture_status, detected_count, len(decoded_samples),
+                    ArcFaceRecognizer.EMBEDDING_DIM, dup_worker.worker_id,
                 )
                 return Response({
                     'error': f"Biometric conflict: face closely matches existing registered worker {dup_worker.full_name} ({dup_worker.worker_id}) at {dup_score}%.",
@@ -810,6 +822,14 @@ class WorkerViewSet(viewsets.ModelViewSet):
             accepted_faces.append((details, sanitize_text(label, max_len=30)))
 
         if not accepted_faces:
+            face_logger.warning(
+                "REGISTRATION_FACE_PIPELINE worker_id=%s face_capture_status=%s "
+                "face_detection_status=%s embedding_generation_status=failed "
+                "embedding_dimensions=0 embedding_storage_status=not_stored",
+                worker.worker_id,
+                face_capture_status,
+                f"detected ({detected_count}/{len(decoded_samples)})" if detected_count else f"not_detected (0/{len(decoded_samples)})",
+            )
             return Response({
                 'error': 'Face enrollment failed: ' + '; '.join(rejected_reasons),
                 'error_code': primary_error_code or 'FACE_NOT_DETECTED',
@@ -838,33 +858,107 @@ class WorkerViewSet(viewsets.ModelViewSet):
                 worker.face_enrolled = True
                 worker.save(update_fields=['face_encoding', 'face_enrolled', 'updated_at'])
 
-            # Verification readback from DB
+            # Verification readback from MySQL
             verified_worker = Worker.objects.get(pk=worker.pk)
             if not verified_worker.face_enrolled or not verified_worker.face_encoding or len(verified_worker.face_encoding) != ArcFaceRecognizer.EMBEDDING_DIM:
+                face_logger.error(
+                    "REGISTRATION_FACE_PIPELINE worker_id=%s face_capture_status=%s "
+                    "face_detection_status=detected(%d/%d) embedding_generation_status=generated "
+                    "embedding_dimensions=%d embedding_storage_status=verification_failed",
+                    worker.worker_id, face_capture_status, detected_count, len(decoded_samples),
+                    ArcFaceRecognizer.EMBEDDING_DIM,
+                )
                 return Response({
                     'error': 'Embedding saved verification check failed after DB persistence.',
                     'error_code': 'ATTENDANCE_RECORDING_FAILED',
                 }, status=500)
         except Exception as exc:
-            face_logger.error("Failed storing face enrollment for %s: %s", worker.worker_id, exc)
+            face_logger.error(
+                "REGISTRATION_FACE_PIPELINE worker_id=%s face_capture_status=%s "
+                "face_detection_status=detected(%d/%d) embedding_generation_status=generated "
+                "embedding_dimensions=%d embedding_storage_status=db_error",
+                worker.worker_id, face_capture_status, detected_count, len(decoded_samples),
+                ArcFaceRecognizer.EMBEDDING_DIM,
+            )
             return Response({
                 'error': f'Database storage failed during face enrollment: {exc}',
                 'error_code': 'ATTENDANCE_RECORDING_FAILED',
             }, status=500)
 
+        emb_dim = len(verified_worker.face_encoding)
+        total_templates = verified_worker.registered_faces.count()
         face_logger.info(
-            "Enrolled worker=%s (%s) samples=%d dim=%d align=%s",
-            worker.worker_id, worker.full_name, len(accepted_faces),
-            len(verified_worker.face_encoding), accepted_faces[0][0].get('alignment_method'),
+            "REGISTRATION_FACE_PIPELINE worker_id=%s face_capture_status=%s "
+            "face_detection_status=detected(%d/%d) embedding_generation_status=generated(%d) "
+            "embedding_dimensions=%d embedding_storage_status=stored(templates=%d,aligned=%s)",
+            verified_worker.worker_id,
+            face_capture_status,
+            detected_count,
+            len(decoded_samples),
+            len(accepted_faces),
+            emb_dim,
+            total_templates,
+            accepted_faces[0][0].get('alignment_method'),
         )
         return Response({
             'message': f'Enrolled {len(accepted_faces)} biometric face template(s) for {worker.full_name}.',
             'worker_id': worker.worker_id,
-            'enrolled_count': worker.registered_faces.count(),
-            'embedding_dim': len(verified_worker.face_encoding),
+            'worker_pk': verified_worker.pk,
+            'enrolled_count': total_templates,
+            'embedding_dim': emb_dim,
+            'biometric_ready': bool(verified_worker.is_active and verified_worker.face_enrolled and emb_dim == ArcFaceRecognizer.EMBEDDING_DIM),
             'model_name': ArcFaceRecognizer.MODEL_LABEL,
             'rejected': rejected_reasons,
             'quality': accepted_faces[0][0]['quality'],
+            'pipeline_log': {
+                'worker_id': verified_worker.worker_id,
+                'face_capture_status': face_capture_status,
+                'face_detection_status': f"detected ({detected_count}/{len(decoded_samples)})",
+                'embedding_generation_status': f"generated ({len(accepted_faces)})",
+                'embedding_dimensions': emb_dim,
+                'embedding_storage_status': f"stored in MySQL ({total_templates} template(s))",
+            },
+        })
+
+    @action(detail=False, methods=['get'], url_path='biometric-audit')
+    def biometric_audit(self, request):
+        """Non-destructive diagnostic audit of stored ArcFace embeddings across all registered workers."""
+        rows = []
+        counts = {'valid': 0, 'missing': 0, 'invalid_dimension': 0, 'inactive': 0}
+        for w in Worker.objects.prefetch_related('registered_faces').all().order_by('worker_id'):
+            enc = w.face_encoding
+            has_centroid = isinstance(enc, list) and len(enc) > 0
+            centroid_dim = len(enc) if isinstance(enc, list) else 0
+            wf_list = list(w.registered_faces.all())
+            valid_wf = sum(
+                1 for wf in wf_list
+                if isinstance(wf.embedding_vector, list) and len(wf.embedding_vector) == ArcFaceRecognizer.EMBEDDING_DIM
+            )
+            if not has_centroid and valid_wf == 0:
+                health = 'invalid_dimension' if wf_list else 'missing'
+            elif centroid_dim != ArcFaceRecognizer.EMBEDDING_DIM and valid_wf == 0:
+                health = 'invalid_dimension'
+            elif not w.is_active:
+                health = 'inactive'
+            else:
+                health = 'valid'
+            counts[health] += 1
+            rows.append({
+                'id': w.pk,
+                'worker_id': w.worker_id,
+                'full_name': w.full_name,
+                'is_active': w.is_active,
+                'face_enrolled': w.face_enrolled,
+                'embedding_dim': centroid_dim,
+                'templates_count': len(wf_list),
+                'valid_templates_count': valid_wf,
+                'biometric_health': health,
+            })
+        return Response({
+            'expected_dim': ArcFaceRecognizer.EMBEDDING_DIM,
+            'model_name': ArcFaceRecognizer.MODEL_LABEL,
+            'summary': counts,
+            'workers': rows,
         })
 
     @action(detail=True, methods=['get'])

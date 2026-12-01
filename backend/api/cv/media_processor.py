@@ -602,21 +602,34 @@ class MediaProcessor:
                     else:
                         if outcome['status'] == 'PROCESSING ERROR':
                             face_failures += 1
-                        if tw.get('worker_id') and (tw.get('force_reverify') or outcome['status'] == 'UNKNOWN'):
-                            tracker.clear_worker_identity(num_tid, status=outcome['status'], reason=outcome['detail'])
+                        if tw.get('worker_id') and not (tw.get('force_reverify') or outcome['status'] == 'UNKNOWN'):
+                            # Preserve valid cached identity when face momentarily turns away (NO FACE / LOW QUALITY)
+                            face_matched_count += 1
+                            self._apply_site_assignment(
+                                tw,
+                                tw.get('worker_id'),
+                                tw.get('worker_name'),
+                                tw.get('identity_confidence') or 0.0,
+                                worker_site_map=worker_site_map,
+                                selected_site_id=selected_site_id,
+                                selected_site_name=selected_site_name,
+                            )
+                        else:
+                            if tw.get('worker_id'):
+                                tracker.clear_worker_identity(num_tid, status=outcome['status'], reason=outcome['detail'])
+                            else:
+                                tracker.set_track_recognition_state(num_tid, outcome['status'], outcome['detail'])
                             tw['worker_pk'] = None
                             tw['worker_id'] = None
                             tw['worker_name'] = 'UNIDENTIFIED'
                             tw['employee_number'] = ''
                             tw['identity_confidence'] = 0.0
-                        else:
-                            tracker.set_track_recognition_state(num_tid, outcome['status'], outcome['detail'])
-                        tw['recognition_status'] = outcome['status']
-                        tw['recognition_detail'] = outcome['detail']
-                        tw['assigned_site_id'] = None
-                        tw['assigned_site_name'] = None
-                        tw['site_assignment_warning'] = False
-                        tw['site_id'] = selected_site_id
+                            tw['recognition_status'] = outcome['status']
+                            tw['recognition_detail'] = outcome['detail']
+                            tw['assigned_site_id'] = None
+                            tw['assigned_site_name'] = None
+                            tw['site_assignment_warning'] = False
+                            tw['site_id'] = selected_site_id
 
                 if face_failures and not face_matched_count:
                     stage_diagnostics['face_recognition'] = f"error ({face_failures} track(s); PPE active)"

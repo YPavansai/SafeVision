@@ -1803,13 +1803,42 @@ class LiveMonitoringIdentificationPipelineTestCase(TestCase):
         self.assertTrue(create_a.json()['is_active'])  # Must NOT default to False on multipart FormData!
         w_a_pk = create_a.json()['id']
 
-        enroll_a = self.client.post(
-            f'/api/workers/{w_a_pk}/register_face/',
-            {'photos': [SimpleUploadedFile('enroll_a.jpg', raw_a, content_type='image/jpeg')]},
-            **self.auth,
-        )
+        with self.assertLogs('safevision.face', level='INFO') as face_logs:
+            enroll_a = self.client.post(
+                f'/api/workers/{w_a_pk}/register_face/',
+                {'photos': [SimpleUploadedFile('enroll_a.jpg', raw_a, content_type='image/jpeg')]},
+                **self.auth,
+            )
         self.assertEqual(enroll_a.status_code, 200)
         self.assertEqual(enroll_a.json()['embedding_dim'], 512)
+        self.assertTrue(enroll_a.json()['biometric_ready'])
+        self.assertIn('pipeline_log', enroll_a.json())
+
+        # Step 1 & Step 2 verification: structured non-sensitive backend log + MySQL DB readback
+        joined_logs = '\n'.join(face_logs.output)
+        for token in (
+            'worker_id=ID-W001',
+            'face_capture_status=',
+            'face_detection_status=',
+            'embedding_generation_status=',
+            'embedding_dimensions=512',
+            'embedding_storage_status=',
+        ):
+            self.assertIn(token, joined_logs)
+        self.assertNotIn('data:image', joined_logs)
+
+        db_worker_a = Worker.objects.get(pk=w_a_pk)
+        self.assertTrue(db_worker_a.face_enrolled)
+        self.assertEqual(len(db_worker_a.face_encoding), 512)
+        self.assertAlmostEqual(float(np.linalg.norm(db_worker_a.face_encoding)), 1.0, places=3)
+        self.assertEqual(WorkerFace.objects.filter(worker_id=w_a_pk).count(), 1)
+
+        audit_res = self.client.get('/api/workers/biometric-audit/', **self.auth)
+        self.assertEqual(audit_res.status_code, 200)
+        audit_a = next((row for row in audit_res.json()['workers'] if row['id'] == w_a_pk), None)
+        self.assertIsNotNone(audit_a)
+        self.assertEqual(audit_a['biometric_health'], 'valid')
+        self.assertEqual(audit_a['embedding_dim'], 512)
 
         # Assign Worker A to Alpha Site
         assign_a = self.client.post(

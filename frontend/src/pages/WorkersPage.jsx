@@ -60,6 +60,12 @@ export default function WorkersPage() {
     initial_site_id: '',
   });
   const [photoFiles, setPhotoFiles] = useState([]);
+  const [addCaptures, setAddCaptures] = useState([]);
+  const [addCamActive, setAddCamActive] = useState(false);
+  const [addCamReady, setAddCamReady] = useState(false);
+  const [addCamError, setAddCamError] = useState('');
+  const addVideoRef = useRef(null);
+  const addCanvasRef = useRef(null);
 
   useEffect(() => {
     fetchSites();
@@ -95,6 +101,92 @@ export default function WorkersPage() {
   const showNotification = (text, type = 'success') => {
     setActionMessage({ text, type });
     setTimeout(() => setActionMessage(null), 5000);
+  };
+
+  const readFilesAsBase64 = (files) =>
+    Promise.all(
+      files.map(
+        (file) =>
+          new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve({ b64: reader.result, label: file.name || 'Upload' });
+            reader.onerror = reject;
+            reader.readAsDataURL(file);
+          })
+      )
+    );
+
+  const stopModalCamera = (videoRef, setActive, setReady) => {
+    if (videoRef.current && videoRef.current.srcObject) {
+      videoRef.current.srcObject.getTracks().forEach((t) => t.stop());
+      videoRef.current.srcObject = null;
+    }
+    setActive(false);
+    setReady(false);
+  };
+
+  const startModalCamera = async (videoRef, setActive, setReady, setError) => {
+    setError('');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setError('[CAMERA_UNAVAILABLE] Browser does not expose webcam access in this context.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      setActive(true);
+      setTimeout(() => {
+        const vid = videoRef.current;
+        if (!vid) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        vid.srcObject = stream;
+        const markReady = () => {
+          if (vid.videoWidth > 0 && vid.videoHeight > 0) setReady(true);
+        };
+        vid.onloadedmetadata = async () => {
+          try { await vid.play(); } catch {}
+          markReady();
+        };
+        vid.onloadeddata = markReady;
+        vid.oncanplay = markReady;
+      }, 50);
+    } catch (err) {
+      const code = (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError')
+        ? 'CAMERA_PERMISSION_DENIED'
+        : 'CAMERA_UNAVAILABLE';
+      setError(`[${code}] ${err?.message || 'Unable to access webcam.'}`);
+    }
+  };
+
+  const captureModalFrame = (videoRef, canvasRef, ready, setError, setCaptures, prefix = 'Webcam') => {
+    const vid = videoRef.current;
+    if (!vid || !ready || vid.videoWidth <= 0) {
+      setError('[FRAME_NOT_AVAILABLE] Webcam stream not ready for frame capture.');
+      return;
+    }
+    const canvas = canvasRef.current || document.createElement('canvas');
+    canvas.width = vid.videoWidth;
+    canvas.height = vid.videoHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+    const b64 = canvas.toDataURL('image/jpeg', 0.92);
+    if (!b64 || b64.length < 500) {
+      setError('[FRAME_NOT_AVAILABLE] Captured frame was empty.');
+      return;
+    }
+    setError('');
+    setCaptures((prev) => [...prev, { b64, label: `${prefix}-${prev.length + 1}` }]);
+  };
+
+  const closeAddModal = () => {
+    stopModalCamera(addVideoRef, setAddCamActive, setAddCamReady);
+    setShowAddModal(false);
+    setAddCaptures([]);
+    setAddCamError('');
   };
 
   const handleCreateWorker = async (e) => {
@@ -139,17 +231,33 @@ export default function WorkersPage() {
 
       let faceMsg = '';
       let faceFailed = false;
-      if (photoFiles.length > 0) {
-        const facePayload = new FormData();
-        photoFiles.forEach((f) => facePayload.append('photos', f));
+      if (photoFiles.length > 0 || addCaptures.length > 0) {
         try {
-          const faceRes = await api.post(`/workers/${res.data.id}/register_face/`, facePayload);
-          faceMsg = ` ${faceRes.data.message || 'Biometric template enrolled.'}`;
+          let faceRes;
+          if (photoFiles.length > 0 && addCaptures.length === 0) {
+            const facePayload = new FormData();
+            photoFiles.forEach((f) => facePayload.append('photos', f));
+            faceRes = await api.post(`/workers/${res.data.id}/register_face/`, facePayload);
+          } else {
+            const fileB64 = await readFilesAsBase64(photoFiles);
+            const allSamples = [...addCaptures, ...fileB64];
+            faceRes = await api.post(`/workers/${res.data.id}/register_face/`, {
+              photos_base64: allSamples.map((s) => s.b64),
+              angle_labels: allSamples.map((s) => s.label),
+            });
+          }
+          const pl = faceRes.data?.pipeline_log;
+          faceMsg = pl
+            ? ` Biometric OK: ${pl.embedding_dimensions}-d ArcFace ${pl.embedding_storage_status}.`
+            : ` ${faceRes.data.message || 'Biometric template enrolled.'}`;
         } catch (faceErr) {
           faceFailed = true;
           const errCode = faceErr.response?.data?.error_code ? `[${faceErr.response.data.error_code}] ` : '';
-          faceMsg = ` Worker created, but face enrollment failed: ${errCode}${faceErr.response?.data?.error || 'Check photo quality and re-enroll.'}`;
+          faceMsg = ` Worker saved, but face enrollment failed: ${errCode}${faceErr.response?.data?.error || 'Check photo quality and click Re-Enroll.'}`;
         }
+      } else {
+        faceFailed = true;
+        faceMsg = ' Warning: No face image captured — click Enroll before using Live Monitoring recognition.';
       }
 
       let assignMsg = '';
@@ -167,7 +275,7 @@ export default function WorkersPage() {
         }
       }
 
-      setShowAddModal(false);
+      closeAddModal();
       fetchWorkers();
       setFormData({
         worker_id: '',
@@ -180,78 +288,16 @@ export default function WorkersPage() {
         initial_site_id: '',
       });
       setPhotoFiles([]);
-      showNotification(`Worker ${res.data.full_name} created.${faceMsg}${assignMsg}`, faceFailed ? 'warning' : 'success');
+      showNotification(`Worker ${res.data.full_name} (${res.data.worker_id}) registered.${faceMsg}${assignMsg}`, faceFailed ? 'warning' : 'success');
     } catch (err) {
       const msg = err.response?.data ? JSON.stringify(err.response.data) : err.message;
       alert('Error saving worker: ' + msg);
     }
   };
 
-  const stopEnrollCamera = () => {
-    if (enrollVideoRef.current && enrollVideoRef.current.srcObject) {
-      enrollVideoRef.current.srcObject.getTracks().forEach((t) => t.stop());
-      enrollVideoRef.current.srcObject = null;
-    }
-    setEnrollCamActive(false);
-    setEnrollCamReady(false);
-  };
-
-  const startEnrollCamera = async () => {
-    setEnrollError('');
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setEnrollError('[CAMERA_UNAVAILABLE] Browser does not expose webcam access in this context.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      });
-      setEnrollCamActive(true);
-      setTimeout(() => {
-        const vid = enrollVideoRef.current;
-        if (!vid) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        vid.srcObject = stream;
-        const markReady = () => {
-          if (vid.videoWidth > 0 && vid.videoHeight > 0) setEnrollCamReady(true);
-        };
-        vid.onloadedmetadata = async () => {
-          try { await vid.play(); } catch {}
-          markReady();
-        };
-        vid.onloadeddata = markReady;
-        vid.oncanplay = markReady;
-      }, 50);
-    } catch (err) {
-      const code = (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError')
-        ? 'CAMERA_PERMISSION_DENIED'
-        : 'CAMERA_UNAVAILABLE';
-      setEnrollError(`[${code}] ${err?.message || 'Unable to access webcam.'}`);
-    }
-  };
-
-  const captureEnrollFrame = () => {
-    const vid = enrollVideoRef.current;
-    if (!vid || !enrollCamReady || vid.videoWidth <= 0) {
-      setEnrollError('[FRAME_NOT_AVAILABLE] Webcam stream not ready for frame capture.');
-      return;
-    }
-    const canvas = enrollCanvasRef.current || document.createElement('canvas');
-    canvas.width = vid.videoWidth;
-    canvas.height = vid.videoHeight;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-    const b64 = canvas.toDataURL('image/jpeg', 0.92);
-    if (!b64 || b64.length < 500) {
-      setEnrollError('[FRAME_NOT_AVAILABLE] Captured frame was empty.');
-      return;
-    }
-    setEnrollError('');
-    setEnrollCaptures((prev) => [...prev, { b64, label: `Webcam-${prev.length + 1}` }]);
-  };
+  const stopEnrollCamera = () => stopModalCamera(enrollVideoRef, setEnrollCamActive, setEnrollCamReady);
+  const startEnrollCamera = () => startModalCamera(enrollVideoRef, setEnrollCamActive, setEnrollCamReady, setEnrollError);
+  const captureEnrollFrame = () => captureModalFrame(enrollVideoRef, enrollCanvasRef, enrollCamReady, setEnrollError, setEnrollCaptures, 'Webcam');
 
   const closeEnrollModal = () => {
     stopEnrollCamera();
@@ -276,26 +322,22 @@ export default function WorkersPage() {
         enrollPhotos.forEach((f) => fd.append('photos', f));
         res = await api.post(`/workers/${enrollWorker.id}/register_face/`, fd);
       } else {
-        const fileBase64 = await Promise.all(
-          enrollPhotos.map(
-            (file) =>
-              new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = () => resolve({ b64: reader.result, label: file.name || 'Upload' });
-                reader.onerror = reject;
-                reader.readAsDataURL(file);
-              })
-          )
-        );
+        const fileBase64 = await readFilesAsBase64(enrollPhotos);
         const allSamples = [...enrollCaptures, ...fileBase64];
         res = await api.post(`/workers/${enrollWorker.id}/register_face/`, {
           photos_base64: allSamples.map((s) => s.b64),
           angle_labels: allSamples.map((s) => s.label),
         });
       }
+      const pl = res.data?.pipeline_log;
       closeEnrollModal();
       fetchWorkers();
-      showNotification(res.data.message, 'success');
+      showNotification(
+        pl
+          ? `${res.data.message} (${pl.embedding_dimensions}-d, ${pl.embedding_storage_status})`
+          : res.data.message,
+        'success'
+      );
     } catch (err) {
       const errCode = err.response?.data?.error_code ? `[${err.response.data.error_code}] ` : '';
       setEnrollError(`${errCode}${err.response?.data?.error || 'Face enrollment failed.'}`);
@@ -432,6 +474,13 @@ export default function WorkersPage() {
     w.department.toLowerCase().includes(searchTerm.toLowerCase())
   );
 
+  const missingBioWorkers = workers.filter(
+    (w) => w.biometric_health === 'missing' || w.biometric_health === 'invalid_dimension' || !w.face_enrolled
+  );
+  const inactiveBioWorkers = workers.filter(
+    (w) => w.biometric_health === 'inactive' || (!w.is_active && w.face_enrolled)
+  );
+
   return (
     <div className="page-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
       <div className="sv-page-header">
@@ -446,6 +495,34 @@ export default function WorkersPage() {
           <UserPlus size={18} /> Register New Worker
         </button>
       </div>
+
+      {!loading && (missingBioWorkers.length > 0 || inactiveBioWorkers.length > 0) && (
+        <div style={{
+          padding: '12px 16px',
+          borderRadius: '14px',
+          background: 'rgba(245, 158, 11, 0.10)',
+          border: '1px solid rgba(245, 158, 11, 0.35)',
+          fontSize: '0.83rem',
+          color: 'var(--amber-primary)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+        }}>
+          <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <AlertCircle size={17} /> Biometric Pipeline Readiness Notice
+          </div>
+          {missingBioWorkers.length > 0 && (
+            <div style={{ color: 'var(--text-dark-secondary)' }}>
+              <strong>{missingBioWorkers.length}</strong> registered worker(s) lack a valid 512-d ArcFace embedding (<code>{missingBioWorkers.slice(0, 6).map((w) => w.worker_id).join(', ')}{missingBioWorkers.length > 6 ? '...' : ''}</code>). Click <strong>Enroll</strong> to capture their face so Live Monitoring can identify them.
+            </div>
+          )}
+          {inactiveBioWorkers.length > 0 && (
+            <div style={{ color: 'var(--text-dark-secondary)' }}>
+              <strong>{inactiveBioWorkers.length}</strong> face-enrolled worker(s) are currently <strong>Inactive</strong> (<code>{inactiveBioWorkers.map((w) => w.worker_id).join(', ')}</code>). Click their <strong>Inactive</strong> status badge to re-enable Live Monitoring matching.
+            </div>
+          )}
+        </div>
+      )}
 
       {actionMessage && (
         <div style={{
@@ -553,8 +630,12 @@ export default function WorkersPage() {
                     )}
                   </td>
                   <td style={{ padding: '12px' }}>
-                    <span className={`badge ${w.face_enrolled ? 'badge-emerald' : 'badge-amber'}`}>
-                      {w.face_enrolled ? `Enrolled (${w.enrolled_faces_count || 1})` : 'Not Enrolled'}
+                    <span className={`badge ${w.biometric_health === 'invalid_dimension' ? 'badge-rose' : w.face_enrolled ? 'badge-emerald' : 'badge-amber'}`}>
+                      {w.biometric_health === 'invalid_dimension'
+                        ? 'Invalid Embedding'
+                        : w.face_enrolled
+                          ? `Enrolled (${w.enrolled_faces_count || 1} • 512-d)`
+                          : 'Missing Embedding'}
                     </span>
                   </td>
                   <td style={{ padding: '12px' }}>
@@ -583,8 +664,8 @@ export default function WorkersPage() {
                       <button onClick={() => openAssignModal(w)} className="btn-secondary" title={w.current_site_assignment ? 'Transfer Site' : 'Assign Site'} style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
                         <ArrowRightLeft size={14} /> {w.current_site_assignment ? 'Transfer' : 'Assign'}
                       </button>
-                      <button onClick={() => setEnrollWorker(w)} className="btn-secondary" title="Enroll Multi-Angle Face Photos" style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
-                        <Camera size={14} /> Enroll
+                      <button onClick={() => setEnrollWorker(w)} className="btn-secondary" title="Enroll or Re-Enroll Multi-Angle Face Photos" style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
+                        <Camera size={14} /> {w.face_enrolled && w.biometric_health !== 'invalid_dimension' ? 'Enroll' : 'Re-Enroll'}
                       </button>
                       <button onClick={() => handleOpenEdit(w)} className="btn-secondary" title="Edit Worker" style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
                         <Edit size={14} />
@@ -607,8 +688,8 @@ export default function WorkersPage() {
       {/* Add Worker Modal */}
       {showAddModal && (
         <div className="sv-modal-backdrop">
-          <div className="glass-panel sv-modal-card">
-            <button onClick={() => setShowAddModal(false)} style={{ position: 'absolute', right: '1.25rem', top: '1.25rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}>
+          <div className="glass-panel sv-modal-card" style={{ maxHeight: '90vh', overflowY: 'auto' }}>
+            <button onClick={closeAddModal} style={{ position: 'absolute', right: '1.25rem', top: '1.25rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}>
               <X size={20} />
             </button>
             <h2 style={{ fontSize: '1.25rem', fontWeight: 700, marginBottom: '1.25rem' }}>Register Worker & Face Profile</h2>
@@ -677,14 +758,62 @@ export default function WorkersPage() {
                 </select>
               </div>
 
+              {/* Inline Live Webcam Face Capture during Registration */}
+              <div style={{ padding: '0.75rem', borderRadius: '12px', background: 'rgba(15, 23, 42, 0.55)', border: '1px solid var(--border-dark)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: addCamActive ? '0.6rem' : 0 }}>
+                  <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--cyan-primary)' }}>
+                    Webcam Face Capture ({addCaptures.length} captured)
+                  </span>
+                  {!addCamActive ? (
+                    <button type="button" onClick={() => startModalCamera(addVideoRef, setAddCamActive, setAddCamReady, setAddCamError)} className="btn-secondary" style={{ fontSize: '0.75rem', padding: '4px 10px', minHeight: '28px' }}>
+                      <Camera size={13} /> Open Webcam
+                    </button>
+                  ) : (
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button type="button" onClick={() => captureModalFrame(addVideoRef, addCanvasRef, addCamReady, setAddCamError, setAddCaptures, 'RegisterCam')} disabled={!addCamReady} className="btn-primary" style={{ fontSize: '0.75rem', padding: '4px 10px', minHeight: '28px' }}>
+                        Capture Face
+                      </button>
+                      <button type="button" onClick={() => stopModalCamera(addVideoRef, setAddCamActive, setAddCamReady)} className="btn-secondary" style={{ fontSize: '0.75rem', padding: '4px 10px', minHeight: '28px' }}>
+                        Stop
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {addCamActive && (
+                  <div style={{ position: 'relative', width: '100%', height: '180px', borderRadius: '10px', overflow: 'hidden', background: '#050811' }}>
+                    <video ref={addVideoRef} autoPlay playsInline muted style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    <canvas ref={addCanvasRef} style={{ display: 'none' }} />
+                  </div>
+                )}
+                {addCaptures.length > 0 && (
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '0.55rem' }}>
+                    {addCaptures.map((cap, idx) => (
+                      <div key={idx} style={{ position: 'relative', width: '52px', height: '52px', borderRadius: '8px', overflow: 'hidden', border: '1px solid var(--cyan-primary)' }}>
+                        <img src={cap.b64} alt={cap.label} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                        <button
+                          type="button"
+                          onClick={() => setAddCaptures((prev) => prev.filter((_, i) => i !== idx))}
+                          style={{ position: 'absolute', top: '2px', right: '2px', background: 'rgba(0,0,0,0.75)', border: 'none', color: '#fff', borderRadius: '50%', width: '15px', height: '15px', fontSize: '10px', cursor: 'pointer' }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {addCamError && (
+                  <div style={{ marginTop: '6px', fontSize: '0.75rem', color: 'var(--rose-primary)' }}>{addCamError}</div>
+                )}
+              </div>
+
               <div>
-                <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Facial Enrollment Images (1 or Multiple Angles — embeddings stored securely)</label>
+                <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Or Upload Facial Images (1 or Multiple Angles — 512-d ArcFace embeddings stored securely)</label>
                 <input type="file" multiple accept="image/*" onChange={(e) => setPhotoFiles(Array.from(e.target.files || []))} className="input-field" style={{ padding: '6px' }} />
               </div>
 
               <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.5rem' }}>
-                <button type="button" onClick={() => setShowAddModal(false)} className="btn-secondary" style={{ flex: 1 }}>Cancel</button>
-                <button type="submit" className="btn-primary" style={{ flex: 1 }}>Save & Enroll</button>
+                <button type="button" onClick={closeAddModal} className="btn-secondary" style={{ flex: 1 }}>Cancel</button>
+                <button type="submit" className="btn-primary" style={{ flex: 1 }}>Save &amp; Enroll</button>
               </div>
             </form>
           </div>

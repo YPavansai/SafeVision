@@ -512,7 +512,7 @@ export default function LiveVideoPlayer({
       canvas.height = Math.max(1, Math.round(vid.videoHeight * scale));
       const ctx = canvas.getContext('2d');
       ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
-      const photoBase64 = canvas.toDataURL('image/jpeg', 0.75);
+      const photoBase64 = canvas.toDataURL('image/jpeg', 0.85);
 
       const frameIdx = webcamFrameRef.current;
       webcamFrameRef.current = frameIdx + 1;

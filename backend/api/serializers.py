@@ -162,18 +162,38 @@ class WorkerSerializer(serializers.ModelSerializer):
     registered_faces = WorkerFaceSerializer(many=True, read_only=True)
     enrolled_faces_count = serializers.SerializerMethodField()
     current_site_assignment = serializers.SerializerMethodField()
+    biometric_health = serializers.SerializerMethodField()
 
     class Meta:
         model = Worker
         fields = [
             'id', 'worker_id', 'employee_number', 'full_name', 'phone_number', 'role',
             'department', 'photo', 'joining_date', 'face_enrolled',
-            'enrolled_faces_count', 'safety_score', 'is_active',
+            'enrolled_faces_count', 'biometric_health', 'safety_score', 'is_active',
             'current_site_assignment',
             'created_at', 'updated_at', 'registered_faces',
         ]
         # Never expose raw face_encoding over REST API responses
         read_only_fields = ['face_enrolled', 'created_at', 'updated_at']
+
+    def get_biometric_health(self, obj):
+        from .cv.face_recognizer import ArcFaceRecognizer
+        enc = getattr(obj, 'face_encoding', None)
+        prefetched = getattr(obj, '_prefetched_objects_cache', {})
+        faces_iter = prefetched['registered_faces'] if 'registered_faces' in prefetched else obj.registered_faces.all()
+        valid_face_rows = any(
+            isinstance(getattr(f, 'embedding_vector', None), list)
+            and len(f.embedding_vector) == ArcFaceRecognizer.EMBEDDING_DIM
+            for f in faces_iter
+        )
+        valid_centroid = isinstance(enc, list) and len(enc) == ArcFaceRecognizer.EMBEDDING_DIM
+        if not valid_centroid and not valid_face_rows:
+            if enc or list(faces_iter):
+                return 'invalid_dimension'
+            return 'missing'
+        if not obj.is_active:
+            return 'inactive'
+        return 'valid'
 
     def get_enrolled_faces_count(self, obj):
         if hasattr(obj, '_prefetched_objects_cache') and 'registered_faces' in obj._prefetched_objects_cache:
