@@ -31,6 +31,7 @@ class ByteTrackWorkerTracker:
 
     def __init__(self, max_stale_frames=30, identity_ttl_frames=45):
         self.next_track_id = 1
+        self.step_count = 0
         self.active_tracks = {}
         self.max_stale_frames = max_stale_frames
         self.identity_ttl_frames = identity_ttl_frames
@@ -65,7 +66,7 @@ class ByteTrackWorkerTracker:
                     continue
                 tx1, ty1, tx2, ty2 = tinfo['box']
                 vx, vy = tinfo.get('velocity', (0.0, 0.0))
-                dt = max(1, min(5, abs(frame_num - tinfo['last_seen'])))
+                dt = max(1, min(5, abs(self.step_count - tinfo.get('last_seen_step', self.step_count))))
                 pred_box = [tx1 + vx * dt, ty1 + vy * dt, tx2 + vx * dt, ty2 + vy * dt]
                 pcx = (pred_box[0] + pred_box[2]) / 2.0
                 pcy = (pred_box[1] + pred_box[3]) / 2.0
@@ -109,11 +110,7 @@ class ByteTrackWorkerTracker:
             if tinfo.get('worker_id') == target_wid:
                 existing_conf = float(tinfo.get('identity_confidence', 0.0))
                 if new_conf >= existing_conf:
-                    tinfo['worker_id'] = None
-                    tinfo['worker_pk'] = None
-                    tinfo['worker_name'] = 'UNIDENTIFIED'
-                    tinfo['employee_number'] = ''
-                    tinfo['identity_confidence'] = 0.0
+                    self.clear_worker_identity(tid, reason='Identity reassigned to higher-confidence face track')
                 else:
                     return
 
@@ -125,9 +122,33 @@ class ByteTrackWorkerTracker:
             tinfo['employee_number'] = worker_info.get('employee_number', '')
             tinfo['identity_confidence'] = new_conf
             tinfo['identity_verified_frame'] = frame_num
+            tinfo['identity_verified_step'] = self.step_count
+            tinfo['recognition_status'] = worker_info.get('recognition_status', 'MATCHED')
+            tinfo['recognition_detail'] = worker_info.get('recognition_detail', '')
+
+    def clear_worker_identity(self, numeric_track_id, status='UNKNOWN', reason=''):
+        tinfo = self.active_tracks.get(numeric_track_id)
+        if tinfo is not None:
+            tinfo['worker_pk'] = None
+            tinfo['worker_id'] = None
+            tinfo['worker_name'] = 'UNIDENTIFIED'
+            tinfo['employee_number'] = ''
+            tinfo['identity_confidence'] = 0.0
+            tinfo['identity_verified_frame'] = -9999
+            tinfo['identity_verified_step'] = -9999
+            tinfo['recognition_status'] = status
+            tinfo['recognition_detail'] = reason
+
+    def set_track_recognition_state(self, numeric_track_id, status, detail=''):
+        tinfo = self.active_tracks.get(numeric_track_id)
+        if tinfo is not None and not tinfo.get('worker_id'):
+            tinfo['recognition_status'] = status
+            tinfo['recognition_detail'] = detail
 
     def update(self, detections, frame_num, workers_analysis=None):
         """Updates worker tracking state with current frame detections."""
+        self.step_count += 1
+        step = self.step_count
         worker_dets = [d for d in detections if d['label'] == 'Worker']
         current_tracked = []
 
@@ -149,22 +170,36 @@ class ByteTrackWorkerTracker:
                 self.next_track_id += 1
                 prev = {}
                 vx, vy = 0.0, 0.0
+                reacquired_gap = 0
+                scale_jump = False
             else:
                 prev = self.active_tracks.get(matched_id, {})
                 px1, py1, px2, py2 = prev.get('box', [x1, y1, x2, y2])
-                dt = max(1, abs(frame_num - prev.get('last_seen', frame_num)))
+                dt = max(1, abs(step - prev.get('last_seen_step', step)))
+                reacquired_gap = max(0, step - prev.get('last_seen_step', step) - 1)
                 vx = ((cx - (px1 + px2) / 2.0) / dt) * 0.5
                 vy = ((cy - (py1 + py2) / 2.0) / dt) * 0.5
+                prev_area = max(1.0, float((px2 - px1) * (py2 - py1)))
+                cur_area = max(1.0, float((x2 - x1) * (y2 - y1)))
+                area_ratio = max(cur_area / prev_area, prev_area / cur_area)
+                scale_jump = area_ratio > 2.2
 
             c_status = status_map.get(tuple(det['box']), det.get('compliance_status', 'Unverified'))
 
-            # Preserve verified worker identity while within TTL, else revert to UNIDENTIFIED
-            id_frame = prev.get('identity_verified_frame', -9999)
-            keep_identity = prev.get('worker_id') and abs(frame_num - id_frame) <= self.identity_ttl_frames
+            # Preserve verified worker identity while within TTL and no large reacquisition gap;
+            # never transfer identity blindly after a long disappearance or drastic scale jump.
+            id_step = prev.get('identity_verified_step', -9999)
+            keep_identity = bool(
+                prev.get('worker_id')
+                and abs(step - id_step) <= self.identity_ttl_frames
+                and reacquired_gap <= 5
+                and not scale_jump
+            )
 
             track_state = {
                 'box': [x1, y1, x2, y2],
                 'last_seen': frame_num,
+                'last_seen_step': step,
                 'velocity': (vx, vy),
                 'status': c_status,
                 'worker_pk': prev.get('worker_pk') if keep_identity else None,
@@ -172,7 +207,11 @@ class ByteTrackWorkerTracker:
                 'worker_name': prev.get('worker_name', 'UNIDENTIFIED') if keep_identity else 'UNIDENTIFIED',
                 'employee_number': prev.get('employee_number', '') if keep_identity else '',
                 'identity_confidence': prev.get('identity_confidence', 0.0) if keep_identity else 0.0,
-                'identity_verified_frame': id_frame if keep_identity else -9999,
+                'identity_verified_frame': prev.get('identity_verified_frame', -9999) if keep_identity else -9999,
+                'identity_verified_step': id_step if keep_identity else -9999,
+                'recognition_status': prev.get('recognition_status', 'NO FACE DETECTED') if keep_identity else 'NO FACE DETECTED',
+                'recognition_detail': prev.get('recognition_detail', '') if keep_identity else '',
+                'force_reverify': bool(reacquired_gap > 1 or scale_jump),
             }
             self.active_tracks[matched_id] = track_state
 
@@ -187,11 +226,14 @@ class ByteTrackWorkerTracker:
                 'worker_name': track_state['worker_name'],
                 'employee_number': track_state['employee_number'],
                 'identity_confidence': track_state['identity_confidence'],
+                'recognition_status': track_state['recognition_status'],
+                'recognition_detail': track_state['recognition_detail'],
+                'force_reverify': track_state['force_reverify'],
             })
 
         stale_ids = [
             tid for tid, tinfo in self.active_tracks.items()
-            if abs(frame_num - tinfo['last_seen']) > self.max_stale_frames
+            if abs(step - tinfo.get('last_seen_step', step)) > self.max_stale_frames
         ]
         for sid in stale_ids:
             del self.active_tracks[sid]
@@ -201,4 +243,5 @@ class ByteTrackWorkerTracker:
     def reset(self):
         """Resets tracking state for new video feeds or live sessions."""
         self.next_track_id = 1
+        self.step_count = 0
         self.active_tracks.clear()

@@ -1339,6 +1339,29 @@ def list_attendance(request):
 
 # --- IMAGE ANALYSIS API ---
 
+def _get_enrolled_workers_and_site_map():
+    """
+    Loads all active face-enrolled workers from the central registry (never site-filtered)
+    along with each worker's active ConstructionSite assignment metadata.
+    """
+    enrolled = list(
+        Worker.objects.filter(is_active=True, face_enrolled=True)
+        .prefetch_related('registered_faces', 'site_assignments__construction_site')
+    )
+    site_map = {}
+    for w in enrolled:
+        active_assign = next((a for a in w.site_assignments.all() if a.status == 'Active'), None)
+        if active_assign and active_assign.construction_site:
+            cs = active_assign.construction_site
+            site_map[w.worker_id] = {
+                'site_pk': cs.pk,
+                'site_id': cs.site_id,
+                'site_code': cs.site_code,
+                'site_name': cs.site_name,
+            }
+    return enrolled, site_map
+
+
 @api_view(['POST'])
 @permission_classes([permissions.IsAdminUser])
 @throttle_classes([ScopedRateThrottle])
@@ -1385,13 +1408,16 @@ def analyze_image(request):
         cfg = AISystemConfig.objects.first()
         conf_thresh = cfg.confidence_threshold if cfg else 0.40
         face_thresh = cfg.face_recognition_threshold if cfg else None
-        enrolled = list(Worker.objects.filter(is_active=True, face_enrolled=True).prefetch_related('registered_faces'))
+        enrolled, worker_site_map = _get_enrolled_workers_and_site_map()
 
         res = processor.process_image(
             input_path,
             confidence_threshold=conf_thresh,
             enrolled_workers=enrolled,
             face_threshold=face_thresh,
+            worker_site_map=worker_site_map,
+            selected_site_id=site_obj.site_id if site_obj else None,
+            selected_site_name=site_obj.site_name if site_obj else None,
         )
         if media_obj:
             media_obj.output_path = res.get('output_url')
@@ -1640,9 +1666,10 @@ def analyze_video_frame(request):
     face_thresh = cfg.face_recognition_threshold if cfg else None
     cooldown_secs = cfg.violation_cooldown_seconds if cfg else 60
 
-    enrolled = list(Worker.objects.filter(is_active=True, face_enrolled=True).prefetch_related('registered_faces'))
+    enrolled, worker_site_map = _get_enrolled_workers_and_site_map()
     site_key_part = site_obj.site_id if site_obj else 'DEFAULT'
     session_key = f"user:{request.user.id}:{mon_session.session_id if mon_session else site_key_part}:{camera.camera_id if camera else source_name}"
+    reset_tracker = str(request.data.get('reset_tracker', 'false')).lower() in ('true', '1', 'yes')
 
     res = processor.process_video_frame(
         frame,
@@ -1651,6 +1678,10 @@ def analyze_video_frame(request):
         session_key=session_key,
         enrolled_workers=enrolled,
         face_threshold=face_thresh,
+        worker_site_map=worker_site_map,
+        selected_site_id=site_obj.site_id if site_obj else None,
+        selected_site_name=site_obj.site_name if site_obj else None,
+        reset_tracker=reset_tracker,
     )
 
     frame_b64 = None
@@ -1819,6 +1850,7 @@ def analyze_video_frame(request):
         'recorded_violations': recorded_violations,
         'tracked_workers': res['tracked_workers'],
         'active_worker_count': res['active_worker_count'],
+        'enrolled_workers_count': len(enrolled),
         'safety_score': res['safety_score'],
         'processing_fps': res['processing_fps'],
         'processing_status': res['processing_status'],

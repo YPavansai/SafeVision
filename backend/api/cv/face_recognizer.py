@@ -64,7 +64,7 @@ class ArcFaceRecognizer:
         if os.path.exists(self.yunet_path):
             try:
                 self.yunet = cv2.FaceDetectorYN_create(
-                    self.yunet_path, '', (320, 320), 0.55, 0.3, 5000
+                    self.yunet_path, '', (320, 320), 0.48, 0.3, 5000
                 )
                 logger.info("Initialized YuNet face detector: %s", self.yunet_path)
             except Exception as exc:
@@ -133,7 +133,10 @@ class ArcFaceRecognizer:
         if orig_h < 20 or orig_w < 20:
             return []
 
-        for target_max_dim in (640.0, 320.0):
+        scales_to_try = [640.0, 320.0]
+        if max(orig_h, orig_w) > 700:
+            scales_to_try.append(960.0)
+        for target_max_dim in scales_to_try:
             scale = min(1.0, target_max_dim / float(max(orig_h, orig_w)))
             if scale < 1.0:
                 work_w = max(32, int(round(orig_w * scale)))
@@ -364,6 +367,10 @@ class ArcFaceRecognizer:
         )
 
         reasons = []
+        fh, fw = bgr_crop.shape[:2]
+        too_small = min(fh, fw) < 24
+        if too_small:
+            reasons.append(f'Face too small ({fw}x{fh}px; move closer)')
         if not is_detected:
             reasons.append('No clear face detected')
         if blur_score < 3.5:
@@ -382,6 +389,8 @@ class ArcFaceRecognizer:
 
         return {
             'is_detected': is_detected,
+            'too_small': too_small,
+            'face_size': [int(fw), int(fh)],
             'blur_score': round(blur_score, 1),
             'is_sharp': blur_score >= 12.0,
             'brightness': round(brightness, 1),

@@ -121,6 +121,7 @@ export default function WorkersPage() {
         workerFd.append('role', formData.role);
         workerFd.append('department', formData.department);
         workerFd.append('joining_date', formData.joining_date);
+        workerFd.append('is_active', 'true');
         workerFd.append('photo', photoFiles[0]);
         res = await api.post('/workers/', workerFd);
       } else {
@@ -352,6 +353,16 @@ export default function WorkersPage() {
     }
   };
 
+  const handleToggleActive = async (worker) => {
+    try {
+      const res = await api.post(`/workers/${worker.id}/toggle_active/`);
+      fetchWorkers();
+      showNotification(res.data?.message || `Updated ${worker.full_name} status.`, 'success');
+    } catch (e) {
+      alert('Failed to toggle worker active status.');
+    }
+  };
+
   const handleViewTimeline = async (worker) => {
     setSelectedWorker(worker);
     setDetailTab('timeline');
@@ -552,7 +563,20 @@ export default function WorkersPage() {
                     </span>
                   </td>
                   <td style={{ padding: '12px' }}>
-                    <span className={`badge ${w.is_active ? 'badge-cyan' : 'badge-rose'}`}>{w.is_active ? 'Active' : 'Inactive'}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleActive(w)}
+                      title="Click to toggle Active/Inactive (only Active face-enrolled workers match in Live Monitoring)"
+                      className={`badge ${w.is_active ? 'badge-cyan' : 'badge-rose'}`}
+                      style={{ cursor: 'pointer', border: 'none' }}
+                    >
+                      {w.is_active ? 'Active' : 'Inactive'}
+                    </button>
+                    {!w.is_active && w.face_enrolled && (
+                      <div style={{ fontSize: '0.68rem', color: 'var(--amber-primary)', marginTop: '3px' }}>
+                        Excluded from Live ID (click to activate)
+                      </div>
+                    )}
                   </td>
                   <td style={{ padding: '12px', textAlign: 'right' }}>
                     <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>

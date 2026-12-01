@@ -687,8 +687,12 @@ class SafetyYOLOv8Detector:
             cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
 
             w_label = w_info.get('worker_name')
+            rec_stat = w_info.get('recognition_status', '')
             if w_label and w_label != 'UNIDENTIFIED' and w_info.get('worker_code'):
-                badge_text = f"{w_label} ({w_info['worker_code']}) | {conf}%"
+                site_warn = ' [SITE WARN]' if w_info.get('site_assignment_warning') else ''
+                badge_text = f"{w_label} ({w_info['worker_code']}){site_warn} | {conf}%"
+            elif rec_stat in ('NO FACE DETECTED', 'FACE QUALITY LOW', 'PROCESSING ERROR'):
+                badge_text = f"{rec_stat} [{w_info.get('track_id') or f'#{wid}'}] | {conf}%"
             elif w_info.get('track_id'):
                 badge_text = f"UNKNOWN WORKER [{w_info['track_id']}] | {conf}%"
             else:

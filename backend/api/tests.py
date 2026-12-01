@@ -1314,7 +1314,7 @@ class FullCentralWorkerAndPPEMonitoringPipelineTestCase(TestCase):
             self.assertIsNotNone(identified)
             self.assertIsNotNone(unknown_t)
             self.assertEqual(identified['compliance_status'], 'Compliant')
-            self.assertEqual(unknown_t['recognition_status'], 'UNKNOWN WORKER')
+            self.assertEqual(unknown_t['recognition_status'], 'UNKNOWN')
             self.assertEqual(unknown_t['compliance_status'], 'Non-Compliant')
             self.assertIn('Safety Helmet', unknown_t['missing_ppe'])
             self.assertEqual(unknown_t['ppe']['helmet'], 'MISSING')
@@ -1392,7 +1392,7 @@ class FullCentralWorkerAndPPEMonitoringPipelineTestCase(TestCase):
         self.assertGreaterEqual(len(u_data['tracked_workers']), 1)
         u_worker = u_data['tracked_workers'][0]
         self.assertIsNone(u_worker.get('worker_id'))
-        self.assertEqual(u_worker['recognition_status'], 'UNKNOWN WORKER')
+        self.assertIn(u_worker['recognition_status'], ('UNKNOWN', 'NO FACE DETECTED'))
         self.assertEqual(u_worker['compliance_status'], 'Non-Compliant')
         self.assertEqual(u_worker['ppe']['vest'], 'PRESENT')
         self.assertEqual(u_worker['ppe']['helmet'], 'MISSING')
@@ -1627,9 +1627,9 @@ class MultiSiteComplianceEndToEndTestCase(TestCase):
                 os.remove(p)
 
         # Verify AdminAuditLog captured events
-        self.assertTrue(AdminAuditLog.objects.filter(action_type='SITE_CREATED', target_id='XX-SITE').exists())
-        self.assertTrue(AdminAuditLog.objects.filter(action_type='WORKER_ASSIGNED').exists())
-        self.assertTrue(AdminAuditLog.objects.filter(action_type='REPORT_GENERATED').exists())
+        self.assertTrue(AdminAuditLog.objects.filter(action='SITE_CREATED', target_id='XX-SITE').exists())
+        self.assertTrue(AdminAuditLog.objects.filter(action='WORKER_ASSIGNED').exists())
+        self.assertTrue(AdminAuditLog.objects.filter(action='REPORT_GENERATED').exists())
 
     def test_selective_violation_archive_restore_and_non_cascading_delete(self):
         site = ConstructionSite.objects.create(site_id='DEL-SITE', site_name='Deletion Test Site')
@@ -1748,4 +1748,285 @@ class MultiSiteComplianceEndToEndTestCase(TestCase):
         self.assertEqual(self.client.get('/api/sites/').status_code, 401)
         self.assertEqual(self.client.get('/api/analytics/sites/', **self.viewer_auth).status_code, 403)
         self.assertEqual(self.client.get('/api/audit-logs/', **self.viewer_auth).status_code, 403)
+
+
+class LiveMonitoringIdentificationPipelineTestCase(TestCase):
+    """
+    Tests 1-7 end-to-end verification of Live Monitoring Worker Identification:
+    - Multipart FormData worker creation defaults is_active=True (not False)
+    - Landscape 16:9 webcam crop (where head extends below 55% of worker bbox) matches via full-frame ArcFace
+    - Worker A vs Worker B vs Unregistered person vs Multi-worker simultaneous recognition
+    - Multi-site global identity lookup + SITE ASSIGNMENT WARNING when worker is assigned elsewhere
+    - Stop/Restart monitoring (reset_tracker) and face failure isolation (PROCESSING ERROR + PPE continues)
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+        self.admin = User.objects.create_superuser(username='id_admin', password='id_admin_pw', email='id@safevision.local')
+        token = str(RefreshToken.for_user(self.admin).access_token)
+        self.auth = {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+
+        self.site_alpha = ConstructionSite.objects.create(site_id='ID-SITE-A', site_name='Alpha Structural Site')
+        self.site_beta = ConstructionSite.objects.create(site_id='ID-SITE-B', site_name='Beta Utility Site')
+
+    @staticmethod
+    def _to_b64(img_np):
+        _, buf = cv2.imencode('.jpg', img_np)
+        return 'data:image/jpeg;base64,' + base64.b64encode(buf).decode('utf-8')
+
+    def test_tests_1_to_7_complete_live_identification_pipeline(self):
+        img_a_path = 'media/worker_photos/WhatsApp_Image_2025-07-11_at_21.29.52_17af1a63.jpg'
+        img_b_path = 'media/worker_photos/WhatsApp_Image_2026-11-03_at_9.50.30_AM.jpeg'
+        img_unk_path = 'media/images/real_construction_worker.jpg'
+        if not (os.path.exists(img_a_path) and os.path.exists(img_b_path) and os.path.exists(img_unk_path)):
+            self.skipTest('Real test worker photos missing on disk')
+
+        # Test 1: Register Worker A via multipart FormData (omitting is_active like frontend photo upload)
+        with open(img_a_path, 'rb') as fa:
+            raw_a = fa.read()
+        create_a = self.client.post(
+            '/api/workers/',
+            {
+                'worker_id': 'ID-W001',
+                'employee_number': 'EMP-ID-001',
+                'full_name': 'Real Worker Alpha',
+                'phone_number': '9848000001',
+                'role': 'Engineer',
+                'department': 'Safety',
+                'joining_date': date.today().isoformat(),
+                'photo': SimpleUploadedFile('worker_a.jpg', raw_a, content_type='image/jpeg'),
+            },
+            **self.auth,
+        )
+        self.assertEqual(create_a.status_code, 201)
+        self.assertTrue(create_a.json()['is_active'])  # Must NOT default to False on multipart FormData!
+        w_a_pk = create_a.json()['id']
+
+        enroll_a = self.client.post(
+            f'/api/workers/{w_a_pk}/register_face/',
+            {'photos': [SimpleUploadedFile('enroll_a.jpg', raw_a, content_type='image/jpeg')]},
+            **self.auth,
+        )
+        self.assertEqual(enroll_a.status_code, 200)
+        self.assertEqual(enroll_a.json()['embedding_dim'], 512)
+
+        # Assign Worker A to Alpha Site
+        assign_a = self.client.post(
+            '/api/assignments/assign/',
+            {'worker_id': 'ID-W001', 'construction_site': self.site_alpha.id, 'assigned_role': 'Safety Engineer'},
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertIn(assign_a.status_code, (200, 201))
+
+        # Test 2: Register Worker B and assign to Beta Site
+        with open(img_b_path, 'rb') as fb:
+            raw_b = fb.read()
+        create_b = self.client.post(
+            '/api/workers/',
+            {
+                'worker_id': 'ID-W002',
+                'employee_number': 'EMP-ID-002',
+                'full_name': 'Real Worker Beta',
+                'phone_number': '9848000002',
+                'role': 'Supervisor',
+                'department': 'Civil',
+                'joining_date': date.today().isoformat(),
+                'photo': SimpleUploadedFile('worker_b.jpg', raw_b, content_type='image/jpeg'),
+            },
+            **self.auth,
+        )
+        self.assertEqual(create_b.status_code, 201)
+        self.assertTrue(create_b.json()['is_active'])
+        w_b_pk = create_b.json()['id']
+
+        enroll_b = self.client.post(
+            f'/api/workers/{w_b_pk}/register_face/',
+            {'photos': [SimpleUploadedFile('enroll_b.jpg', raw_b, content_type='image/jpeg')]},
+            **self.auth,
+        )
+        self.assertEqual(enroll_b.status_code, 200)
+        self.client.post(
+            '/api/assignments/assign/',
+            {'worker_id': 'ID-W002', 'construction_site': self.site_beta.id, 'assigned_role': 'Site Supervisor'},
+            content_type='application/json',
+            **self.auth,
+        )
+
+        # Simulate 640x360 16:9 webcam landscape crop where Worker A head falls below 55% of worker bbox
+        img_a_np = cv2.imread(img_a_path)
+        scale_a = min(1.0, 640.0 / img_a_np.shape[1])
+        cam_a = cv2.resize(img_a_np, (int(img_a_np.shape[1] * scale_a), int(img_a_np.shape[0] * scale_a)))
+        h_a = cam_a.shape[0]
+        land_a = cam_a[max(0, h_a // 4):min(h_a, h_a // 4 + 360), :640]
+
+        res_a = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({
+                'photo_base64': self._to_b64(land_a),
+                'site_id': 'ID-SITE-A',
+                'zone': 'North Gate',
+                'frame_num': 0,
+                'reset_tracker': True,
+            }),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_a.status_code, 200)
+        tws_a = res_a.json()['tracked_workers']
+        self.assertGreaterEqual(len(tws_a), 1)
+        self.assertEqual(tws_a[0]['worker_id'], 'ID-W001')
+        self.assertEqual(tws_a[0]['worker_name'], 'Real Worker Alpha')
+        self.assertEqual(tws_a[0]['recognition_status'], 'MATCHED')
+        self.assertFalse(tws_a[0]['site_assignment_warning'])
+        self.assertEqual(tws_a[0]['assigned_site_id'], 'ID-SITE-A')
+
+        # Test 2 check: Live Monitoring frame of Worker B returns ID-W002 (NOT confused with ID-W001)
+        img_b_np = cv2.imread(img_b_path)
+        scale_b = min(1.0, 640.0 / img_b_np.shape[1])
+        cam_b = cv2.resize(img_b_np, (int(img_b_np.shape[1] * scale_b), int(img_b_np.shape[0] * scale_b)))
+        res_b = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({
+                'photo_base64': self._to_b64(cam_b),
+                'site_id': 'ID-SITE-B',
+                'zone': 'Tower 1',
+                'frame_num': 0,
+                'reset_tracker': True,
+            }),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_b.status_code, 200)
+        tws_b = res_b.json()['tracked_workers']
+        self.assertGreaterEqual(len(tws_b), 1)
+        self.assertEqual(tws_b[0]['worker_id'], 'ID-W002')
+        self.assertEqual(tws_b[0]['worker_name'], 'Real Worker Beta')
+        self.assertEqual(tws_b[0]['recognition_status'], 'MATCHED')
+
+        # Test 3: Unregistered person -> NOT matched to A or B
+        img_unk_np = cv2.imread(img_unk_path)
+        res_u = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({
+                'photo_base64': self._to_b64(img_unk_np),
+                'site_id': 'ID-SITE-A',
+                'frame_num': 0,
+                'reset_tracker': True,
+            }),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_u.status_code, 200)
+        tws_u = res_u.json()['tracked_workers']
+        self.assertGreaterEqual(len(tws_u), 1)
+        self.assertIsNone(tws_u[0]['worker_id'])
+        self.assertIn(tws_u[0]['recognition_status'], ('UNKNOWN', 'NO FACE DETECTED', 'FACE QUALITY LOW'))
+
+        # Test 4: Multiple registered workers in same frame -> each gets their own registered identity
+        left_w = cv2.resize(img_a_np[380:1180, 120:760], (360, 480))
+        right_w = cv2.resize(img_b_np[50:1200, 100:1150], (360, 480))
+        dual_frame = np.full((520, 820, 3), 200, dtype=np.uint8)
+        dual_frame[20:500, 30:390] = left_w
+        dual_frame[20:500, 430:790] = right_w
+
+        res_dual = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({
+                'photo_base64': self._to_b64(dual_frame),
+                'frame_num': 0,
+                'reset_tracker': True,
+            }),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_dual.status_code, 200)
+        matched_ids = {t.get('worker_id') for t in res_dual.json()['tracked_workers'] if t.get('worker_id')}
+        self.assertEqual(matched_ids, {'ID-W001', 'ID-W002'})
+
+        # Test 5: Multi-site check — Worker A monitored under Site B still recognized globally,
+        # triggers SITE ASSIGNMENT WARNING instead of falsely returning UNKNOWN WORKER!
+        res_site_warn = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({
+                'photo_base64': self._to_b64(land_a),
+                'site_id': 'ID-SITE-B',
+                'zone': 'Beta Entrance',
+                'frame_num': 0,
+                'reset_tracker': True,
+            }),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(res_site_warn.status_code, 200)
+        sw = res_site_warn.json()['tracked_workers'][0]
+        self.assertEqual(sw['worker_id'], 'ID-W001')
+        self.assertEqual(sw['worker_name'], 'Real Worker Alpha')
+        self.assertEqual(sw['recognition_status'], 'SITE ASSIGNMENT WARNING')
+        self.assertTrue(sw['site_assignment_warning'])
+        self.assertEqual(sw['assigned_site_id'], 'ID-SITE-A')
+
+        # Test 6: Stop & Restart monitoring session preserves recognition cleanly
+        sess = self.client.post(
+            '/api/monitoring/sessions/start/',
+            {'site_id': 'ID-SITE-A', 'source_type': 'Laptop Webcam', 'zone': 'Zone 1'},
+            content_type='application/json',
+            **self.auth,
+        ).json()
+        f_s1 = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({
+                'photo_base64': self._to_b64(land_a),
+                'monitoring_session_id': sess['session_id'],
+                'frame_num': 0,
+                'reset_tracker': True,
+            }),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(f_s1.json()['tracked_workers'][0]['worker_id'], 'ID-W001')
+        self.client.post('/api/monitoring/sessions/stop/', {'session_id': sess['session_id']}, content_type='application/json', **self.auth)
+
+        # Restart fresh session
+        sess2 = self.client.post(
+            '/api/monitoring/sessions/start/',
+            {'site_id': 'ID-SITE-A', 'source_type': 'Laptop Webcam', 'zone': 'Zone 1'},
+            content_type='application/json',
+            **self.auth,
+        ).json()
+        f_s2 = self.client.post(
+            '/api/analysis/video-frame/',
+            json.dumps({
+                'photo_base64': self._to_b64(land_a),
+                'monitoring_session_id': sess2['session_id'],
+                'frame_num': 0,
+                'reset_tracker': True,
+            }),
+            content_type='application/json',
+            **self.auth,
+        )
+        self.assertEqual(f_s2.json()['tracked_workers'][0]['worker_id'], 'ID-W001')
+        self.assertEqual(f_s2.json()['tracked_workers'][0]['recognition_status'], 'MATCHED')
+
+        # Test 7: Temporarily disable face recognition -> PPE analysis & worker detection continue cleanly!
+        from api.views import processor
+        with patch.object(processor.face_recognizer, 'extract_all_faces', side_effect=RuntimeError('Simulated ArcFace offline')):
+            res_no_face = self.client.post(
+                '/api/analysis/video-frame/',
+                json.dumps({
+                    'photo_base64': self._to_b64(land_a),
+                    'site_id': 'ID-SITE-A',
+                    'frame_num': 0,
+                    'reset_tracker': True,
+                }),
+                content_type='application/json',
+                **self.auth,
+            )
+        self.assertEqual(res_no_face.status_code, 200)
+        nf_tw = res_no_face.json()['tracked_workers'][0]
+        self.assertEqual(nf_tw['recognition_status'], 'PROCESSING ERROR')
+        self.assertEqual(nf_tw['compliance_status'], 'Non-Compliant')
+        self.assertEqual(nf_tw['ppe']['helmet'], 'MISSING')
+
 

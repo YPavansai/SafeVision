@@ -132,6 +132,7 @@ export default function LiveVideoPlayer({
   const selectedZoneRef = useRef(selectedZone);
   const cameraMetadataRef = useRef(cameraMetadata);
   const monitoringSessionIdRef = useRef(null);
+  const resetTrackerNextRef = useRef(true);
   const soundEnabledRef = useRef(soundEnabled);
 
   useEffect(() => {
@@ -515,6 +516,8 @@ export default function LiveVideoPlayer({
 
       const frameIdx = webcamFrameRef.current;
       webcamFrameRef.current = frameIdx + 1;
+      const shouldResetTracker = resetTrackerNextRef.current;
+      resetTrackerNextRef.current = false;
       appendStageLog(`6. Frame captured (#${frameIdx}, ${canvas.width}x${canvas.height}).`);
       appendStageLog(`7. Frame #${frameIdx} sent to ${api.defaults.baseURL || '/api'}/analysis/video-frame/.`);
 
@@ -527,6 +530,7 @@ export default function LiveVideoPlayer({
           site_id: selectedSiteRef.current?.site_id || cameraMetadataRef.current?.site_id || undefined,
           zone: selectedZoneRef.current || cameraMetadataRef.current?.zone || undefined,
           monitoring_session_id: monitoringSessionIdRef.current || undefined,
+          reset_tracker: shouldResetTracker,
           record_violations: true,
           include_frame_b64: false,
         },
@@ -572,6 +576,8 @@ export default function LiveVideoPlayer({
     const controller = new AbortController();
     abortControllerRef.current = controller;
     try {
+      const shouldResetTracker = resetTrackerNextRef.current;
+      resetTrackerNextRef.current = false;
       const res = await api.post(
         '/analysis/video-frame/',
         {
@@ -582,6 +588,7 @@ export default function LiveVideoPlayer({
           site_id: selectedSiteRef.current?.site_id || cameraMetadataRef.current?.site_id || undefined,
           zone: selectedZoneRef.current || cameraMetadataRef.current?.zone || undefined,
           monitoring_session_id: monitoringSessionIdRef.current || undefined,
+          reset_tracker: shouldResetTracker,
           record_violations: true,
         },
         { signal: controller.signal, timeout: 20000 }
@@ -642,6 +649,8 @@ export default function LiveVideoPlayer({
 
   const handleStartMonitoring = async () => {
     consecutiveErrorsRef.current = 0;
+    resetTrackerNextRef.current = true;
+    webcamFrameRef.current = 0;
     setRetryCount(0);
     setAiError('');
     setAiErrorCode('');
@@ -702,13 +711,26 @@ export default function LiveVideoPlayer({
     const matchAnalysis = workersAnalysis.find(
       (wa) => wa.track_id === tw.track_id || (wa.worker_code && wa.worker_code === tw.worker_id)
     );
+    const hasWorkerId = Boolean(tw.worker_id || matchAnalysis?.worker_code);
+    const recStatus =
+      tw.recognition_status
+      || matchAnalysis?.recognition_status
+      || (hasWorkerId ? 'MATCHED' : 'NO FACE DETECTED');
     return {
       ...tw,
+      worker_id: tw.worker_id || matchAnalysis?.worker_code || null,
+      worker_name: tw.worker_name && tw.worker_name !== 'UNIDENTIFIED'
+        ? tw.worker_name
+        : (matchAnalysis?.worker_name || 'UNIDENTIFIED'),
       ppe_details: tw.ppe_details || matchAnalysis?.ppe || {},
       missing_ppe: tw.missing_ppe || matchAnalysis?.missing_ppe || [],
       confirmed_violations: tw.confirmed_violations || matchAnalysis?.confirmed_violations || [],
       confidence: tw.confidence ?? matchAnalysis?.confidence ?? leadDetConf ?? 0,
-      recognition_status: tw.recognition_status || (tw.worker_id ? 'Identified' : 'UNKNOWN WORKER'),
+      recognition_status: recStatus,
+      recognition_detail: tw.recognition_detail || matchAnalysis?.recognition_detail || '',
+      assigned_site_id: tw.assigned_site_id ?? matchAnalysis?.assigned_site_id ?? null,
+      assigned_site_name: tw.assigned_site_name ?? matchAnalysis?.assigned_site_name ?? null,
+      site_assignment_warning: Boolean(tw.site_assignment_warning ?? matchAnalysis?.site_assignment_warning),
       compliance_status: tw.compliance_status || matchAnalysis?.compliance_status || 'Unverified',
     };
   });
@@ -766,7 +788,9 @@ export default function LiveVideoPlayer({
       ctx.lineWidth = 2.5;
       ctx.strokeRect(x, y, bw, bh);
 
-      const idLabel = w.worker_id ? `${w.track_id} | ${w.worker_name}` : `${w.track_id} | UNKNOWN WORKER`;
+      const idLabel = w.worker_id
+        ? `${w.track_id} | ${w.worker_name} (${w.worker_id})${w.site_assignment_warning ? ' [SITE WARN]' : ''}`
+        : `${w.track_id} | ${w.recognition_status === 'NO FACE DETECTED' || w.recognition_status === 'FACE QUALITY LOW' || w.recognition_status === 'PROCESSING ERROR' ? w.recognition_status : 'UNKNOWN WORKER'}`;
       const ppeLine =
         w.missing_ppe?.length > 0
           ? `MISSING: ${w.missing_ppe.join(', ')}`
@@ -1035,15 +1059,22 @@ export default function LiveVideoPlayer({
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
-                    <strong style={{ fontFamily: 'var(--font-mono)', color: tw.worker_id ? 'var(--emerald-primary)' : 'var(--amber-primary)' }}>
-                      {tw.worker_id ? `${tw.worker_name} (${tw.worker_id})` : `UNKNOWN WORKER [${tw.track_id}]`}
+                    <strong style={{
+                      fontFamily: 'var(--font-mono)',
+                      color: tw.worker_id
+                        ? (tw.site_assignment_warning ? 'var(--amber-primary)' : 'var(--emerald-primary)')
+                        : 'var(--amber-primary)',
+                    }}>
+                      {tw.worker_id
+                        ? `${tw.worker_name} (${tw.worker_id})`
+                        : `${tw.recognition_status === 'UNKNOWN' ? 'UNKNOWN WORKER' : tw.recognition_status} [${tw.track_id}]`}
                     </strong>
                     <span className={`badge ${tw.compliance_status === 'Compliant' ? 'badge-emerald' : tw.compliance_status === 'Non-Compliant' ? 'badge-rose' : 'badge-amber'}`} style={{ fontSize: '0.65rem' }}>
                       {tw.compliance_status}
                     </span>
                   </div>
                   <div style={{ fontSize: '0.74rem', color: 'var(--text-dark-secondary)' }}>
-                    Track ID: {tw.track_id} | Conf: {tw.confidence}%
+                    Track ID: {tw.track_id} | Rec: {tw.recognition_status} | Conf: {tw.confidence}%
                     {tw.missing_ppe?.length ? ` | Missing: ${tw.missing_ppe.join(', ')}` : ''}
                   </div>
                 </button>
@@ -1070,11 +1101,63 @@ export default function LiveVideoPlayer({
               WORKER DETAILS
             </h4>
             <div style={{ fontSize: '0.82rem', display: 'flex', flexDirection: 'column', gap: '4px', color: 'var(--text-dark-secondary)' }}>
-              <div>Worker ID: <strong style={{ fontFamily: 'var(--font-mono)', color: activeWorker.worker_id ? 'var(--emerald-primary)' : 'var(--amber-primary)' }}>{activeWorker.worker_id || 'UNKNOWN WORKER'}</strong></div>
-              <div>Worker Name: <strong>{activeWorker.worker_id ? activeWorker.worker_name : 'Unregistered / Unverified'}</strong></div>
+              <div>
+                Worker ID:{' '}
+                <strong style={{
+                  fontFamily: 'var(--font-mono)',
+                  color: activeWorker.worker_id ? 'var(--emerald-primary)' : 'var(--amber-primary)',
+                }}>
+                  {activeWorker.worker_id || (activeWorker.recognition_status === 'UNKNOWN' ? 'UNKNOWN WORKER' : activeWorker.recognition_status)}
+                </strong>
+              </div>
+              <div>
+                Worker Name:{' '}
+                <strong>
+                  {activeWorker.worker_id
+                    ? activeWorker.worker_name
+                    : activeWorker.recognition_status === 'NO FACE DETECTED'
+                      ? 'Face Not Visible in Frame'
+                      : activeWorker.recognition_status === 'FACE QUALITY LOW'
+                        ? 'Face Blurred / Low Quality'
+                        : activeWorker.recognition_status === 'PROCESSING ERROR'
+                          ? 'Recognition Pipeline Error'
+                          : 'Unregistered / Unverified'}
+                </strong>
+              </div>
               <div>Active Site / Zone: <strong>{selectedSiteObj?.site_name || cameraMetadata?.site_id || 'Unassigned'} / {selectedZone || cameraMetadata?.zone || '-'}</strong></div>
+              {activeWorker.worker_id && (
+                <div>
+                  Assigned Site:{' '}
+                  <strong style={{ color: activeWorker.site_assignment_warning ? 'var(--amber-primary)' : 'var(--emerald-primary)' }}>
+                    {activeWorker.assigned_site_name
+                      ? `${activeWorker.assigned_site_name} (${activeWorker.assigned_site_id})`
+                      : 'Unassigned'}
+                  </strong>
+                </div>
+              )}
               <div>Tracking ID: <strong style={{ fontFamily: 'var(--font-mono)' }}>{activeWorker.track_id}</strong></div>
-              <div>Recognition: <strong>{activeWorker.recognition_status}</strong> {activeWorker.identity_confidence ? `(${activeWorker.identity_confidence}%)` : ''}</div>
+              <div>
+                Recognition:{' '}
+                <span className={`badge ${
+                  activeWorker.recognition_status === 'MATCHED'
+                    ? 'badge-emerald'
+                    : activeWorker.recognition_status === 'PROCESSING ERROR'
+                      ? 'badge-rose'
+                      : 'badge-amber'
+                }`} style={{ fontSize: '0.7rem' }}>
+                  {activeWorker.recognition_status}{activeWorker.identity_confidence ? ` (${activeWorker.identity_confidence}%)` : ''}
+                </span>
+              </div>
+              {activeWorker.recognition_detail && (
+                <div style={{ fontSize: '0.74rem', color: activeWorker.site_assignment_warning ? 'var(--amber-primary)' : 'var(--text-dark-muted)' }}>
+                  {activeWorker.recognition_detail}
+                </div>
+              )}
+              {frameData?.enrolled_workers_count === 0 && (
+                <div style={{ fontSize: '0.74rem', color: 'var(--amber-primary)' }}>
+                  0 active face-enrolled workers in registry — activate or enroll workers on Workers page.
+                </div>
+              )}
               <div>Detection Confidence: <strong>{activeWorker.confidence}%</strong></div>
               <div>
                 Compliance Status:{' '}

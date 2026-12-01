@@ -215,6 +215,17 @@ class WorkerSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Phone number must contain at least 7 digits.")
         return cleaned
 
+    def validate(self, attrs):
+        # DRF's BooleanField turns omitted HTML/FormData checkbox keys into False on QueryDict.
+        # Preserve default is_active=True on creation when caller omitted is_active,
+        # and avoid accidentally deactivating on partial multipart updates.
+        if self.instance is None:
+            if 'is_active' not in self.initial_data:
+                attrs['is_active'] = True
+        elif self.partial and 'is_active' not in self.initial_data:
+            attrs.pop('is_active', None)
+        return super().validate(attrs)
+
     def create(self, validated_data):
         if 'is_active' not in self.initial_data:
             validated_data['is_active'] = True
