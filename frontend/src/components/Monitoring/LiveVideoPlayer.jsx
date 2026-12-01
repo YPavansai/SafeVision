@@ -95,6 +95,9 @@ export default function LiveVideoPlayer({
   customStreamUrl = '',
   selectedCameraId = '',
   cameraMetadata = null,
+  selectedSiteObj = null,
+  selectedZone = '',
+  onMonitoringStateChange = null,
 }) {
   const [monitoringActive, setMonitoringActive] = useState(false);
   const [cameraConnected, setCameraConnected] = useState(false);
@@ -125,6 +128,10 @@ export default function LiveVideoPlayer({
   const webcamSessionRef = useRef(0);
   const monitoringActiveRef = useRef(false);
   const selectedCameraIdRef = useRef(selectedCameraId);
+  const selectedSiteRef = useRef(selectedSiteObj);
+  const selectedZoneRef = useRef(selectedZone);
+  const cameraMetadataRef = useRef(cameraMetadata);
+  const monitoringSessionIdRef = useRef(null);
   const soundEnabledRef = useRef(soundEnabled);
 
   useEffect(() => {
@@ -132,8 +139,24 @@ export default function LiveVideoPlayer({
   }, [selectedCameraId]);
 
   useEffect(() => {
+    selectedSiteRef.current = selectedSiteObj;
+  }, [selectedSiteObj]);
+
+  useEffect(() => {
+    selectedZoneRef.current = selectedZone;
+  }, [selectedZone]);
+
+  useEffect(() => {
+    cameraMetadataRef.current = cameraMetadata;
+  }, [cameraMetadata]);
+
+  useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
+
+  useEffect(() => {
+    if (onMonitoringStateChange) onMonitoringStateChange(monitoringActive);
+  }, [monitoringActive, onMonitoringStateChange]);
 
   const appendStageLog = useCallback((stage, level = 'info') => {
     const ts = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -351,6 +374,48 @@ export default function LiveVideoPlayer({
     }
   }, [appendStageLog, clearTimersAndRequests, stopWebcamStream]);
 
+  const stopBackendSession = useCallback(async () => {
+    const sid = monitoringSessionIdRef.current;
+    if (!sid) return;
+    monitoringSessionIdRef.current = null;
+    try {
+      await api.post('/monitoring/sessions/stop/', { session_id: sid });
+    } catch {
+      // Non-fatal session close
+    }
+  }, []);
+
+  const startBackendSession = useCallback(async (streamTypeOverride = activeStreamType) => {
+    const siteCode = selectedSiteRef.current?.site_id || cameraMetadataRef.current?.site_id || '';
+    if (!siteCode || monitoringSessionIdRef.current) return;
+    const sourceLabel =
+      streamTypeOverride === 'webcam'
+        ? 'Laptop Webcam'
+        : streamTypeOverride === 'wireless'
+          ? 'IP Stream'
+          : 'Uploaded Video';
+    try {
+      const res = await api.post('/monitoring/sessions/start/', {
+        site_id: siteCode,
+        camera_id: selectedCameraIdRef.current || '',
+        source_type: sourceLabel,
+        zone: selectedZoneRef.current || cameraMetadataRef.current?.zone || 'General Zone',
+      });
+      if (res.data?.session_id) {
+        monitoringSessionIdRef.current = res.data.session_id;
+        appendStageLog(`Monitoring session started: ${res.data.session_id} (${res.data.site_name_snapshot || siteCode} / ${res.data.zone || 'General Zone'}).`);
+      }
+    } catch {
+      // Fall back cleanly to site_id / camera_id frame tagging if session creation unavailable
+    }
+  }, [activeStreamType, appendStageLog]);
+
+  useEffect(() => {
+    return () => {
+      stopBackendSession();
+    };
+  }, [stopBackendSession]);
+
   // Switch between stream sources cleanly without resetting webcam when only camera metadata changes
   useEffect(() => {
     setVideoName(selectedVideo);
@@ -361,11 +426,13 @@ export default function LiveVideoPlayer({
     setAiError('');
     setAiStatus('IDLE');
     clearOverlayCanvas();
+    stopBackendSession();
 
     if (activeStreamType === 'webcam') {
       connectWebcamPreview();
       return () => {
         stopWebcamStream(false);
+        stopBackendSession();
       };
     }
 
@@ -374,10 +441,12 @@ export default function LiveVideoPlayer({
     setVideoPlaying(true);
     setMonitoringActive(true);
     monitoringActiveRef.current = true;
+    startBackendSession(activeStreamType);
 
     return () => {
       monitoringActiveRef.current = false;
       clearTimersAndRequests();
+      stopBackendSession();
     };
   }, [activeStreamType, selectedVideo, customStreamUrl]);
 
@@ -455,6 +524,9 @@ export default function LiveVideoPlayer({
           photo_base64: photoBase64,
           frame_num: frameIdx,
           camera_id: selectedCameraIdRef.current || undefined,
+          site_id: selectedSiteRef.current?.site_id || cameraMetadataRef.current?.site_id || undefined,
+          zone: selectedZoneRef.current || cameraMetadataRef.current?.zone || undefined,
+          monitoring_session_id: monitoringSessionIdRef.current || undefined,
           record_violations: true,
           include_frame_b64: false,
         },
@@ -507,6 +579,9 @@ export default function LiveVideoPlayer({
           stream_url: sUrl,
           frame_num: frameNum,
           camera_id: selectedCameraIdRef.current || undefined,
+          site_id: selectedSiteRef.current?.site_id || cameraMetadataRef.current?.site_id || undefined,
+          zone: selectedZoneRef.current || cameraMetadataRef.current?.zone || undefined,
+          monitoring_session_id: monitoringSessionIdRef.current || undefined,
           record_violations: true,
         },
         { signal: controller.signal, timeout: 20000 }
@@ -583,10 +658,12 @@ export default function LiveVideoPlayer({
         const ok = await connectWebcamPreview();
         if (!ok) return;
       }
+      await startBackendSession('webcam');
       monitoringActiveRef.current = true;
       setMonitoringActive(true);
       appendStageLog('Monitoring started: capturing resized 640px webcam frames (1–1.5 FPS) for YOLO + ByteTrack + ArcFace + PPE.');
     } else {
+      await startBackendSession(activeStreamType);
       setCameraConnected(true);
       setVideoPlaying(true);
       monitoringActiveRef.current = true;
@@ -596,6 +673,7 @@ export default function LiveVideoPlayer({
   };
 
   const handleStopMonitoring = () => {
+    stopBackendSession();
     if (activeStreamType === 'webcam') {
       stopWebcamStream(true);
     } else {
@@ -781,6 +859,11 @@ export default function LiveVideoPlayer({
         <span style={{ ...getStatusPillStyle(monitoringActive ? 'cyan' : 'muted'), padding: '4px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
           MONITORING: {monitoringActive ? 'ACTIVE' : 'STOPPED'}
         </span>
+        {(selectedSiteObj?.site_name || cameraMetadata?.site_id) && (
+          <span style={{ ...getStatusPillStyle('cyan'), padding: '4px 10px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
+            SITE: {selectedSiteObj?.site_name || cameraMetadata?.site_id} • ZONE: {selectedZone || cameraMetadata?.zone || 'General'}
+          </span>
+        )}
       </div>
 
       {/* AI Processing Error Banner (non-blocking — live camera video stays visible underneath) */}
@@ -989,6 +1072,7 @@ export default function LiveVideoPlayer({
             <div style={{ fontSize: '0.82rem', display: 'flex', flexDirection: 'column', gap: '4px', color: 'var(--text-dark-secondary)' }}>
               <div>Worker ID: <strong style={{ fontFamily: 'var(--font-mono)', color: activeWorker.worker_id ? 'var(--emerald-primary)' : 'var(--amber-primary)' }}>{activeWorker.worker_id || 'UNKNOWN WORKER'}</strong></div>
               <div>Worker Name: <strong>{activeWorker.worker_id ? activeWorker.worker_name : 'Unregistered / Unverified'}</strong></div>
+              <div>Active Site / Zone: <strong>{selectedSiteObj?.site_name || cameraMetadata?.site_id || 'Unassigned'} / {selectedZone || cameraMetadata?.zone || '-'}</strong></div>
               <div>Tracking ID: <strong style={{ fontFamily: 'var(--font-mono)' }}>{activeWorker.track_id}</strong></div>
               <div>Recognition: <strong>{activeWorker.recognition_status}</strong> {activeWorker.identity_confidence ? `(${activeWorker.identity_confidence}%)` : ''}</div>
               <div>Detection Confidence: <strong>{activeWorker.confidence}%</strong></div>

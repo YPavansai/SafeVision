@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useCallback } from 'react';
 import {
   Users,
   UserCheck,
@@ -8,7 +8,13 @@ import {
   Video,
   FileSpreadsheet,
   Cpu,
-  MapPin
+  MapPin,
+  Building2,
+  Camera,
+  Flame,
+  AlertTriangle,
+  ShieldCheck,
+  BarChart3,
 } from 'lucide-react';
 import {
   Chart as ChartJS,
@@ -20,7 +26,7 @@ import {
   BarElement,
   PointElement,
   LineElement,
-  Title
+  Title,
 } from 'chart.js';
 import { Pie, Bar, Line } from 'react-chartjs-2';
 import ErrorBoundary from '../components/ErrorBoundary';
@@ -30,14 +36,51 @@ import { useNavigate } from 'react-router-dom';
 const SafetyScene3D = lazy(() => import('../components/ThreeCanvas/SafetyScene3D'));
 
 ChartJS.register(
-  ArcElement, Tooltip, Legend, CategoryScale, LinearScale, BarElement, PointElement, LineElement, Title
+  ArcElement,
+  Tooltip,
+  Legend,
+  CategoryScale,
+  LinearScale,
+  BarElement,
+  PointElement,
+  LineElement,
+  Title
 );
 
 export default function Dashboard() {
   const [stats, setStats] = useState(null);
+  const [sites, setSites] = useState([]);
+  const [selectedSiteId, setSelectedSiteId] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const navigate = useNavigate();
+
+  const fetchSites = useCallback(async () => {
+    try {
+      const res = await api.get('/sites/');
+      setSites(Array.isArray(res.data) ? res.data : (res.data?.results || []));
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  const fetchDashboardStats = useCallback(async () => {
+    try {
+      const params = selectedSiteId ? { site_id: selectedSiteId } : {};
+      const res = await api.get('/dashboard/stats/', { params });
+      setStats(res.data);
+      setError('');
+    } catch (e) {
+      console.error('Failed to load dashboard metrics:', e);
+      setError('Unable to refresh live telemetry from database.');
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedSiteId]);
+
+  useEffect(() => {
+    fetchSites();
+  }, [fetchSites]);
 
   useEffect(() => {
     fetchDashboardStats();
@@ -47,20 +90,7 @@ export default function Dashboard() {
       }
     }, 15000);
     return () => clearInterval(interval);
-  }, []);
-
-  const fetchDashboardStats = async () => {
-    try {
-      const res = await api.get('/dashboard/stats/');
-      setStats(res.data);
-      setError('');
-    } catch (e) {
-      console.error('Failed to load dashboard metrics:', e);
-      setError('Unable to refresh live telemetry from database.');
-    } finally {
-      setLoading(false);
-    }
-  };
+  }, [fetchDashboardStats]);
 
   if (loading) {
     return (
@@ -83,8 +113,8 @@ export default function Dashboard() {
     datasets: [{
       data: stats?.charts?.compliance_pie?.data || [],
       backgroundColor: ['#06b6d4', '#3b82f6', '#10b981', '#f59e0b', '#f43f5e'],
-      borderWidth: 0
-    }]
+      borderWidth: 0,
+    }],
   };
 
   const barData = {
@@ -93,8 +123,8 @@ export default function Dashboard() {
       label: 'Incident Count',
       data: stats?.charts?.violations_bar?.data || [],
       backgroundColor: 'rgba(244, 63, 94, 0.78)',
-      borderRadius: 8
-    }]
+      borderRadius: 8,
+    }],
   };
 
   const lineData = {
@@ -105,8 +135,8 @@ export default function Dashboard() {
       borderColor: '#06b6d4',
       backgroundColor: 'rgba(6, 182, 212, 0.15)',
       fill: true,
-      tension: 0.35
-    }]
+      tension: 0.35,
+    }],
   };
 
   const siteData = {
@@ -115,21 +145,90 @@ export default function Dashboard() {
       label: 'Site Incidents',
       data: stats?.charts?.site_breakdown?.data?.length ? stats.charts.site_breakdown.data : [0],
       backgroundColor: 'rgba(245, 158, 11, 0.78)',
-      borderRadius: 8
-    }]
+      borderRadius: 8,
+    }],
   };
 
   const chartOptions = {
     responsive: true,
     maintainAspectRatio: false,
     plugins: {
-      legend: { labels: { color: '#94a3b8', font: { family: 'Outfit', size: 11 } } }
+      legend: { labels: { color: '#94a3b8', font: { family: 'Outfit', size: 11 } } },
     },
     scales: {
       x: { ticks: { color: '#64748b' }, grid: { color: 'rgba(255,255,255,0.05)' } },
-      y: { beginAtZero: true, ticks: { color: '#64748b', precision: 0 }, grid: { color: 'rgba(255,255,255,0.05)' } }
-    }
+      y: { beginAtZero: true, ticks: { color: '#64748b', precision: 0 }, grid: { color: 'rgba(255,255,255,0.05)' } },
+    },
   };
+
+  const kpiCards = [
+    {
+      label: 'Total Construction Sites',
+      value: stats?.total_sites ?? sites.length ?? 0,
+      sub: `${stats?.active_sites ?? 0} Active Sites`,
+      color: 'var(--cyan-primary)',
+      bg: 'rgba(6, 182, 212, 0.15)',
+      icon: Building2,
+    },
+    {
+      label: 'Total Registered Workers',
+      value: stats?.total_workers ?? 0,
+      sub: `${stats?.enrolled_workers ?? 0} Face-Enrolled`,
+      color: 'var(--cyan-primary)',
+      bg: 'rgba(59, 130, 246, 0.15)',
+      icon: Users,
+    },
+    {
+      label: 'Active Monitoring Sources',
+      value: stats?.total_cameras ?? 0,
+      sub: `${stats?.active_monitoring_sessions ?? 0} Active Sessions`,
+      color: 'var(--emerald-primary)',
+      bg: 'rgba(16, 185, 129, 0.15)',
+      icon: Camera,
+    },
+    {
+      label: "Today's Attendance",
+      value: stats?.today_attendance ?? stats?.workers_on_site ?? 0,
+      sub: `${stats?.active_shifts ?? stats?.workers_on_site ?? 0} Active • ${stats?.completed_shifts ?? 0} Completed`,
+      color: 'var(--emerald-primary)',
+      bg: 'rgba(16, 185, 129, 0.15)',
+      icon: UserCheck,
+    },
+    {
+      label: 'Total Violations',
+      value: stats?.total_violations ?? 0,
+      sub: `${stats?.pending_violations ?? 0} Pending Review`,
+      color: 'var(--rose-primary)',
+      bg: 'rgba(244, 63, 94, 0.15)',
+      icon: ShieldAlert,
+    },
+    {
+      label: 'Open Violations',
+      value: stats?.open_violations ?? stats?.pending_violations ?? 0,
+      sub: 'Awaiting Resolution / Review',
+      color: 'var(--amber-primary)',
+      bg: 'rgba(245, 158, 11, 0.15)',
+      icon: AlertTriangle,
+    },
+    {
+      label: 'Critical Violations',
+      value: stats?.critical_violations ?? 0,
+      sub: 'Immediate Escalation Required',
+      color: 'var(--rose-primary)',
+      bg: 'rgba(244, 63, 94, 0.18)',
+      icon: Flame,
+    },
+    {
+      label: 'Overall Compliance Score',
+      value: `${stats?.overall_compliance_score ?? stats?.average_safety_score ?? 100}%`,
+      sub: stats?.compliance_observations?.evaluated_observations
+        ? `Based on ${stats.compliance_observations.evaluated_observations} evaluated checks`
+        : 'Evaluated PPE Observations Index',
+      color: 'var(--emerald-primary)',
+      bg: 'rgba(16, 185, 129, 0.15)',
+      icon: ShieldCheck,
+    },
+  ];
 
   return (
     <div className="page-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
@@ -139,27 +238,46 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* Hero Banner */}
-      <div className="glass-panel sv-grid-hero" style={{
-        padding: 'clamp(1.25rem, 3vw, 2rem)',
-        borderRadius: '24px',
-        background: 'linear-gradient(135deg, rgba(15, 23, 42, 0.92) 0%, rgba(30, 41, 59, 0.82) 100%)',
-        position: 'relative',
-        overflow: 'hidden'
-      }}>
+      {/* Hero Banner & Quick Site Selector */}
+      <div
+        className="glass-panel sv-grid-hero"
+        style={{
+          padding: 'clamp(1.25rem, 3vw, 2rem)',
+          borderRadius: '24px',
+          background: 'linear-gradient(135deg, rgba(15, 23, 42, 0.92) 0%, rgba(30, 41, 59, 0.82) 100%)',
+          position: 'relative',
+          overflow: 'hidden',
+        }}
+      >
         <div>
           <div className="badge badge-amber" style={{ marginBottom: '0.85rem' }}>
-            <Activity size={14} /> LIVE SAFETY COMPLIANCE MONITOR
+            <Activity size={14} /> LIVE MULTI-SITE COMPLIANCE MONITOR
           </div>
           <h1 style={{ fontSize: 'clamp(1.4rem, 3vw, 2.2rem)', fontWeight: 800, marginBottom: '0.65rem', lineHeight: '1.2', color: '#f8fafc' }}>
             SafeVision Command Center
           </h1>
-          <p style={{ color: '#94a3b8', fontSize: '0.92rem', maxWidth: '580px', lineHeight: '1.6', marginBottom: '1.25rem' }}>
-            Real-time construction safety compliance & worker monitoring powered by YOLOv8 PPE detection, aligned facial recognition, and ByteTrack tracking.
+          <p style={{ color: '#94a3b8', fontSize: '0.92rem', maxWidth: '580px', lineHeight: '1.6', marginBottom: '1rem' }}>
+            Enterprise multi-site construction safety compliance, worker assignment tracking, YOLOv8 PPE detection, and ArcFace attendance telemetry.
           </p>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem' }}>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', alignItems: 'center' }}>
+            <select
+              aria-label="Quick Site Selection"
+              value={selectedSiteId}
+              onChange={(e) => setSelectedSiteId(e.target.value)}
+              className="input-field"
+              style={{ width: '230px', backgroundColor: 'rgba(15, 23, 42, 0.85)', color: '#f8fafc' }}
+            >
+              <option value="">All Construction Sites (Global)</option>
+              {sites.map((s) => (
+                <option key={s.id} value={s.site_id}>{s.site_name} ({s.site_id})</option>
+              ))}
+            </select>
             <button onClick={() => navigate('/monitoring')} className="btn-primary">
               <Video size={18} /> Launch CCTV Monitor
+            </button>
+            <button onClick={() => navigate('/analytics')} className="btn-secondary" style={{ color: '#f8fafc' }}>
+              <BarChart3 size={18} /> Site Analytics
             </button>
             <button onClick={() => navigate('/reports')} className="btn-secondary" style={{ color: '#f8fafc' }}>
               <FileSpreadsheet size={18} /> Export Report
@@ -176,56 +294,26 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Metrics Cards & AI SYSTEM STATUS */}
+      {/* 8 Summary Metric Cards + AI System Status */}
       <div className="sv-grid-dashboard-top">
-        <div className="sv-grid-2">
-          <div className="glass-panel glass-card-interactive" style={{ padding: '1.25rem', borderRadius: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>Registered Workers</span>
-              <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: 'rgba(6, 182, 212, 0.15)', color: 'var(--cyan-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <Users size={20} />
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.9rem' }}>
+          {kpiCards.map((card) => {
+            const Icon = card.icon;
+            return (
+              <div key={card.label} className="glass-panel glass-card-interactive" style={{ padding: '1.1rem', borderRadius: '16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.55rem' }}>
+                  <span style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>{card.label}</span>
+                  <div style={{ width: '32px', height: '32px', borderRadius: '9px', background: card.bg, color: card.color, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                    <Icon size={17} />
+                  </div>
+                </div>
+                <h2 style={{ fontSize: '1.65rem', fontWeight: 800, color: card.color }}>{card.value}</h2>
+                <span style={{ fontSize: '0.73rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>
+                  {card.sub}
+                </span>
               </div>
-            </div>
-            <h2 style={{ fontSize: '1.8rem', fontWeight: 800 }}>{stats?.total_workers ?? 0}</h2>
-            <span style={{ fontSize: '0.75rem', color: 'var(--emerald-primary)', fontWeight: 600 }}>
-              {stats?.enrolled_workers ?? 0} Face-Enrolled Active Roster
-            </span>
-          </div>
-
-          <div className="glass-panel glass-card-interactive" style={{ padding: '1.25rem', borderRadius: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>Workers On-Site Today</span>
-              <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: 'rgba(16, 185, 129, 0.15)', color: 'var(--emerald-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <UserCheck size={20} />
-              </div>
-            </div>
-            <h2 style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--emerald-primary)' }}>{stats?.workers_on_site ?? 0}</h2>
-            <span style={{ fontSize: '0.75rem', color: 'var(--text-dark-secondary)' }}>
-              {stats?.completed_shifts ?? 0} Completed Shifts Today
-            </span>
-          </div>
-
-          <div className="glass-panel glass-card-interactive" style={{ padding: '1.25rem', borderRadius: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>SITE SAFETY SCORE</span>
-              <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: 'rgba(245, 158, 11, 0.15)', color: 'var(--amber-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <Activity size={20} />
-              </div>
-            </div>
-            <h2 style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--amber-primary)' }}>{stats?.average_safety_score ?? 100} / 100</h2>
-            <span style={{ fontSize: '0.75rem', color: 'var(--amber-primary)', fontWeight: 600 }}>Database-Driven Compliance Index</span>
-          </div>
-
-          <div className="glass-panel glass-card-interactive" style={{ padding: '1.25rem', borderRadius: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', fontWeight: 600 }}>Total Risk Alerts</span>
-              <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: 'rgba(244, 63, 94, 0.15)', color: 'var(--rose-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <ShieldAlert size={20} />
-              </div>
-            </div>
-            <h2 style={{ fontSize: '1.8rem', fontWeight: 800, color: 'var(--rose-primary)' }}>{stats?.total_violations ?? 0}</h2>
-            <span style={{ fontSize: '0.75rem', color: 'var(--rose-primary)', fontWeight: 600 }}>{stats?.pending_violations ?? 0} Pending Review</span>
-          </div>
+            );
+          })}
         </div>
 
         {/* AI SYSTEM STATUS */}
@@ -250,6 +338,41 @@ export default function Dashboard() {
           </div>
         </div>
       </div>
+
+      {/* Site-Wise Compliance Overview */}
+      {stats?.site_compliance_overview?.length > 0 && (
+        <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '20px' }}>
+          <div className="sv-page-header" style={{ marginBottom: '0.85rem' }}>
+            <h3 style={{ fontSize: '1.05rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Building2 size={18} color="var(--cyan-primary)" /> Site-Wise Compliance Overview
+            </h3>
+            <button onClick={() => navigate('/sites')} className="btn-secondary" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
+              Manage Sites <ArrowUpRight size={14} />
+            </button>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.85rem' }}>
+            {stats.site_compliance_overview.map((sc) => (
+              <div key={sc.site_id} style={{ padding: '0.95rem 1.05rem', borderRadius: '14px', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-dark)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                  <strong style={{ fontSize: '0.92rem' }}>{sc.site_name}</strong>
+                  <span className={`badge ${sc.compliance_score >= 85 ? 'badge-emerald' : sc.compliance_score >= 65 ? 'badge-amber' : 'badge-rose'}`}>
+                    {sc.compliance_score}%
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-dark-muted)', marginBottom: '6px' }}>
+                  {sc.site_id} • {sc.status}
+                </div>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', fontSize: '0.77rem', color: 'var(--text-dark-secondary)' }}>
+                  <span>Workers: <strong>{sc.worker_count}</strong></span>
+                  <span>Today: <strong>{sc.today_attendance}</strong></span>
+                  <span>Open: <strong style={{ color: 'var(--amber-primary)' }}>{sc.open_violations}</strong></span>
+                  <span>Critical: <strong style={{ color: 'var(--rose-primary)' }}>{sc.critical_violations}</strong></span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Analytics Charts */}
       <div className="sv-grid-2">
@@ -284,7 +407,7 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {/* Repeat Offenders + Recent Alert Stream */}
+      {/* Repeat Offenders */}
       {stats?.repeat_offenders?.length > 0 && (
         <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '20px' }}>
           <h3 style={{ fontSize: '1rem', fontWeight: 700, marginBottom: '0.85rem' }}>Workers Requiring Safety Coaching (Repeat Alerts)</h3>
@@ -298,57 +421,112 @@ export default function Dashboard() {
         </div>
       )}
 
-      <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '20px' }}>
-        <div className="sv-page-header" style={{ marginBottom: '1rem' }}>
-          <h3 style={{ fontSize: '1.05rem', fontWeight: 700 }}>Real-Time Risk Alert Stream</h3>
-          <button onClick={() => navigate('/alerts')} className="btn-secondary" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
-            View All Risk Alerts <ArrowUpRight size={14} />
-          </button>
-        </div>
+      {/* High-Priority Safety Alerts & Recent Attendance */}
+      <div className="sv-grid-2">
+        <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '20px' }}>
+          <div className="sv-page-header" style={{ marginBottom: '1rem' }}>
+            <h3 style={{ fontSize: '1.05rem', fontWeight: 700 }}>High-Priority Safety Alerts</h3>
+            <button onClick={() => navigate('/alerts')} className="btn-secondary" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
+              View All <ArrowUpRight size={14} />
+            </button>
+          </div>
 
-        <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', minWidth: '640px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
-            <thead>
-              <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
-                <th style={{ padding: '10px' }}>Alert ID</th>
-                <th style={{ padding: '10px' }}>Worker</th>
-                <th style={{ padding: '10px' }}>Violation</th>
-                <th style={{ padding: '10px' }}>Location / Camera</th>
-                <th style={{ padding: '10px' }}>Severity</th>
-                <th style={{ padding: '10px' }}>Review Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(!stats?.recent_alerts || stats.recent_alerts.length === 0) ? (
-                <tr>
-                  <td colSpan={6} style={{ padding: '1.5rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
-                    No recent violations recorded in database.
-                  </td>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', minWidth: '520px', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
+              <thead>
+                <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
+                  <th style={{ padding: '8px' }}>Alert ID</th>
+                  <th style={{ padding: '8px' }}>Worker</th>
+                  <th style={{ padding: '8px' }}>Violation / Site</th>
+                  <th style={{ padding: '8px' }}>Severity</th>
+                  <th style={{ padding: '8px' }}>Status</th>
                 </tr>
-              ) : (
-                stats.recent_alerts.map((alert) => (
-                  <tr key={alert.id} style={{ borderBottom: '1px solid var(--border-dark)' }}>
-                    <td style={{ padding: '12px 10px', fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--cyan-primary)' }}>{alert.violation_id}</td>
-                    <td style={{ padding: '12px 10px', fontWeight: 600 }}>{alert.worker_detail?.full_name || alert.worker_name_snapshot || 'UNIDENTIFIED'}</td>
-                    <td style={{ padding: '12px 10px' }}>{alert.violation_type}</td>
-                    <td style={{ padding: '12px 10px', fontSize: '0.8rem', color: 'var(--text-dark-secondary)' }}>
-                      {alert.site_id ? `${alert.site_id} / ${alert.zone} (${alert.camera_id_snapshot})` : alert.source_file}
-                    </td>
-                    <td style={{ padding: '12px 10px' }}>
-                      <span className={`badge ${alert.severity === 'Critical' || alert.severity === 'High' ? 'badge-rose' : 'badge-amber'}`}>
-                        {alert.severity}
-                      </span>
-                    </td>
-                    <td style={{ padding: '12px 10px' }}>
-                      <span className={`badge ${alert.status === 'Resolved' ? 'badge-emerald' : 'badge-rose'}`}>
-                        {alert.review_status || alert.status}
-                      </span>
+              </thead>
+              <tbody>
+                {(!stats?.recent_alerts || stats.recent_alerts.length === 0) ? (
+                  <tr>
+                    <td colSpan={5} style={{ padding: '1.5rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
+                      No recent active violations recorded.
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  stats.recent_alerts.map((alert) => (
+                    <tr key={alert.id} style={{ borderBottom: '1px solid var(--border-dark)' }}>
+                      <td style={{ padding: '10px 8px', fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--cyan-primary)' }}>{alert.violation_id}</td>
+                      <td style={{ padding: '10px 8px', fontWeight: 600 }}>{alert.worker_detail?.full_name || alert.worker_name_snapshot || 'UNIDENTIFIED'}</td>
+                      <td style={{ padding: '10px 8px' }}>
+                        <div>{alert.violation_type}</div>
+                        <div style={{ fontSize: '0.73rem', color: 'var(--text-dark-muted)' }}>
+                          {alert.site_name_snapshot || alert.site_id || '-'} {alert.zone ? `• ${alert.zone}` : ''}
+                        </div>
+                      </td>
+                      <td style={{ padding: '10px 8px' }}>
+                        <span className={`badge ${alert.severity === 'Critical' || alert.severity === 'High' ? 'badge-rose' : 'badge-amber'}`}>
+                          {alert.severity}
+                        </span>
+                      </td>
+                      <td style={{ padding: '10px 8px' }}>
+                        <span className={`badge ${alert.status === 'Resolved' ? 'badge-emerald' : 'badge-rose'}`}>
+                          {alert.review_status || alert.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '20px' }}>
+          <div className="sv-page-header" style={{ marginBottom: '1rem' }}>
+            <h3 style={{ fontSize: '1.05rem', fontWeight: 700 }}>Recent Site Attendance</h3>
+            <button onClick={() => navigate('/attendance')} className="btn-secondary" style={{ padding: '6px 12px', fontSize: '0.8rem' }}>
+              Attendance Log <ArrowUpRight size={14} />
+            </button>
+          </div>
+
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', minWidth: '480px', borderCollapse: 'collapse', fontSize: '0.84rem' }}>
+              <thead>
+                <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
+                  <th style={{ padding: '8px' }}>Worker</th>
+                  <th style={{ padding: '8px' }}>Site</th>
+                  <th style={{ padding: '8px' }}>Date</th>
+                  <th style={{ padding: '8px' }}>Mode</th>
+                  <th style={{ padding: '8px' }}>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(!stats?.recent_attendance || stats.recent_attendance.length === 0) ? (
+                  <tr>
+                    <td colSpan={5} style={{ padding: '1.5rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
+                      No recent attendance records found.
+                    </td>
+                  </tr>
+                ) : (
+                  stats.recent_attendance.map((att) => (
+                    <tr key={att.id} style={{ borderBottom: '1px solid var(--border-dark)' }}>
+                      <td style={{ padding: '10px 8px', fontWeight: 600 }}>
+                        {att.worker_detail?.full_name || att.worker_name_snapshot || 'Worker'}
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-dark-muted)' }}>{att.worker_detail?.worker_id || '-'}</div>
+                      </td>
+                      <td style={{ padding: '10px 8px', fontSize: '0.78rem' }}>{att.site_name_snapshot || att.site_id_snapshot || '-'}</td>
+                      <td style={{ padding: '10px 8px', fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>{att.date}</td>
+                      <td style={{ padding: '10px 8px' }}>
+                        <span className={`badge ${att.attendance_mode === 'Manual' ? 'badge-amber' : 'badge-cyan'}`}>
+                          {att.attendance_mode || 'Automatic'}
+                        </span>
+                      </td>
+                      <td style={{ padding: '10px 8px' }}>
+                        <span className={`badge ${att.status === 'Completed' ? 'badge-emerald' : 'badge-cyan'}`}>{att.status}</span>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>

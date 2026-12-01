@@ -9,12 +9,18 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
-  Camera
+  Camera,
+  Building2,
+  ArrowRightLeft,
+  ShieldAlert,
+  Calendar
 } from 'lucide-react';
 import api, { resolveMediaUrl } from '../services/api';
 
 export default function WorkersPage() {
   const [workers, setWorkers] = useState([]);
+  const [sites, setSites] = useState([]);
+  const [siteFilter, setSiteFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
@@ -31,6 +37,16 @@ export default function WorkersPage() {
   const [editWorkerData, setEditWorkerData] = useState(null);
   const [selectedWorker, setSelectedWorker] = useState(null);
   const [timelineData, setTimelineData] = useState(null);
+  const [workerHistoryData, setWorkerHistoryData] = useState(null);
+  const [detailTab, setDetailTab] = useState('timeline');
+  const [assignModalWorker, setAssignModalWorker] = useState(null);
+  const [assignForm, setAssignForm] = useState({
+    construction_site: '',
+    assigned_role: 'Laborer',
+    start_date: new Date().toISOString().split('T')[0],
+    notes: '',
+  });
+  const [assignSubmitting, setAssignSubmitting] = useState(false);
   const [actionMessage, setActionMessage] = useState(null);
 
   const [formData, setFormData] = useState({
@@ -41,16 +57,33 @@ export default function WorkersPage() {
     role: 'Laborer',
     department: 'Civil',
     joining_date: new Date().toISOString().split('T')[0],
+    initial_site_id: '',
   });
   const [photoFiles, setPhotoFiles] = useState([]);
 
   useEffect(() => {
-    fetchWorkers();
+    fetchSites();
   }, []);
 
-  const fetchWorkers = async () => {
+  useEffect(() => {
+    fetchWorkers();
+  }, [siteFilter]);
+
+  const fetchSites = async () => {
     try {
-      const res = await api.get('/workers/');
+      const res = await api.get('/sites/');
+      const list = Array.isArray(res.data) ? res.data : (res.data?.results || []);
+      setSites(list);
+    } catch (e) {
+      console.error('Failed to fetch sites:', e);
+    }
+  };
+
+  const fetchWorkers = async () => {
+    setLoading(true);
+    try {
+      const params = siteFilter ? { site_id: siteFilter } : {};
+      const res = await api.get('/workers/', { params });
       setWorkers(Array.isArray(res.data) ? res.data : (res.data?.results || []));
     } catch (e) {
       console.error('Failed to fetch workers:', e);
@@ -118,6 +151,21 @@ export default function WorkersPage() {
         }
       }
 
+      let assignMsg = '';
+      if (formData.initial_site_id) {
+        try {
+          await api.post('/assignments/assign/', {
+            worker_id: res.data.worker_id,
+            construction_site: Number(formData.initial_site_id),
+            assigned_role: formData.role || 'Laborer',
+            start_date: formData.joining_date,
+          });
+          assignMsg = ' Assigned to construction site.';
+        } catch (assignErr) {
+          assignMsg = ` Site assignment note: ${assignErr.response?.data?.error || 'Check site assignment.'}`;
+        }
+      }
+
       setShowAddModal(false);
       fetchWorkers();
       setFormData({
@@ -128,9 +176,10 @@ export default function WorkersPage() {
         role: 'Laborer',
         department: 'Civil',
         joining_date: new Date().toISOString().split('T')[0],
+        initial_site_id: '',
       });
       setPhotoFiles([]);
-      showNotification(`Worker ${res.data.full_name} created.${faceMsg}`, faceFailed ? 'warning' : 'success');
+      showNotification(`Worker ${res.data.full_name} created.${faceMsg}${assignMsg}`, faceFailed ? 'warning' : 'success');
     } catch (err) {
       const msg = err.response?.data ? JSON.stringify(err.response.data) : err.message;
       alert('Error saving worker: ' + msg);
@@ -305,11 +354,63 @@ export default function WorkersPage() {
 
   const handleViewTimeline = async (worker) => {
     setSelectedWorker(worker);
+    setDetailTab('timeline');
+    setTimelineData(null);
+    setWorkerHistoryData(null);
     try {
-      const res = await api.get(`/workers/${worker.id}/timeline/`);
-      setTimelineData(res.data);
+      const [tlRes, histRes] = await Promise.allSettled([
+        api.get(`/workers/${worker.id}/timeline/`),
+        api.get('/assignments/worker-history/', { params: { worker_id: worker.worker_id } }),
+      ]);
+      if (tlRes.status === 'fulfilled') setTimelineData(tlRes.value.data);
+      if (histRes.status === 'fulfilled') setWorkerHistoryData(histRes.value.data);
     } catch (e) {
       console.error('Timeline fetch error:', e);
+    }
+  };
+
+  const openAssignModal = (worker) => {
+    const activeSites = sites.filter((s) => s.status !== 'Inactive');
+    const currentSitePk = worker.current_site_assignment?.construction_site || '';
+    const defaultTarget = currentSitePk
+      ? (activeSites.find((s) => String(s.id) !== String(currentSitePk))?.id || '')
+      : (activeSites[0]?.id || '');
+    setAssignModalWorker(worker);
+    setAssignForm({
+      construction_site: String(defaultTarget || ''),
+      assigned_role: worker.current_site_assignment?.assigned_role || worker.role || 'Laborer',
+      start_date: new Date().toISOString().split('T')[0],
+      notes: '',
+    });
+  };
+
+  const handleAssignOrTransfer = async (e) => {
+    e.preventDefault();
+    if (!assignModalWorker || !assignForm.construction_site) {
+      alert('Please choose a target construction site.');
+      return;
+    }
+    setAssignSubmitting(true);
+    const hasCurrent = Boolean(assignModalWorker.current_site_assignment);
+    const endpoint = hasCurrent ? '/assignments/transfer/' : '/assignments/assign/';
+    try {
+      const res = await api.post(endpoint, {
+        worker_id: assignModalWorker.worker_id,
+        construction_site: Number(assignForm.construction_site),
+        assigned_role: assignForm.assigned_role,
+        start_date: assignForm.start_date,
+        notes: assignForm.notes,
+      });
+      setAssignModalWorker(null);
+      fetchWorkers();
+      showNotification(
+        res.data?.message || (hasCurrent ? 'Worker transferred to new site.' : 'Worker assigned to site.'),
+        'success'
+      );
+    } catch (err) {
+      alert(err.response?.data?.error || 'Site assignment failed.');
+    } finally {
+      setAssignSubmitting(false);
     }
   };
 
@@ -353,8 +454,8 @@ export default function WorkersPage() {
         </div>
       )}
 
-      <div className="glass-panel" style={{ padding: '1rem', borderRadius: '16px' }}>
-        <div style={{ position: 'relative' }}>
+      <div className="glass-panel" style={{ padding: '1rem', borderRadius: '16px', display: 'flex', gap: '0.85rem', flexWrap: 'wrap', alignItems: 'center' }}>
+        <div style={{ position: 'relative', flex: '1 1 280px' }}>
           <Search size={18} style={{ position: 'absolute', left: '14px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dark-muted)' }} />
           <input
             type="text"
@@ -365,18 +466,34 @@ export default function WorkersPage() {
             style={{ paddingLeft: '42px' }}
           />
         </div>
+        <div style={{ minWidth: '220px' }}>
+          <select
+            aria-label="Filter workers by site"
+            value={siteFilter}
+            onChange={(e) => setSiteFilter(e.target.value)}
+            className="input-field"
+          >
+            <option value="">All Construction Sites</option>
+            {sites.map((s) => (
+              <option key={s.id} value={s.site_id}>
+                {s.site_name} ({s.site_id})
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       <div className="glass-panel" style={{ padding: 'clamp(1rem, 2.5vw, 1.5rem)', borderRadius: '20px', overflowX: 'auto' }}>
         {loading ? (
           <div style={{ padding: '3rem', textAlign: 'center' }}><Activity className="animate-spin" size={32} color="var(--cyan-primary)" /></div>
         ) : (
-          <table style={{ width: '100%', minWidth: '760px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
+          <table style={{ width: '100%', minWidth: '880px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
             <thead>
               <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
                 <th style={{ padding: '12px' }}>Worker ID</th>
                 <th style={{ padding: '12px' }}>Full Name</th>
                 <th style={{ padding: '12px' }}>Department</th>
+                <th style={{ padding: '12px' }}>Assigned Site</th>
                 <th style={{ padding: '12px' }}>Biometrics</th>
                 <th style={{ padding: '12px' }}>Safety Score</th>
                 <th style={{ padding: '12px' }}>Status</th>
@@ -411,6 +528,20 @@ export default function WorkersPage() {
                   </td>
                   <td style={{ padding: '12px', color: 'var(--text-dark-secondary)' }}>{w.department}</td>
                   <td style={{ padding: '12px' }}>
+                    {w.current_site_assignment ? (
+                      <div>
+                        <span className="badge badge-cyan" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                          <Building2 size={12} /> {w.current_site_assignment.site_name}
+                        </span>
+                        <div style={{ fontSize: '0.7rem', color: 'var(--text-dark-muted)', marginTop: '2px' }}>
+                          {w.current_site_assignment.site_id} • {w.current_site_assignment.assigned_role}
+                        </div>
+                      </div>
+                    ) : (
+                      <span className="badge badge-amber">Unassigned</span>
+                    )}
+                  </td>
+                  <td style={{ padding: '12px' }}>
                     <span className={`badge ${w.face_enrolled ? 'badge-emerald' : 'badge-amber'}`}>
                       {w.face_enrolled ? `Enrolled (${w.enrolled_faces_count || 1})` : 'Not Enrolled'}
                     </span>
@@ -425,13 +556,16 @@ export default function WorkersPage() {
                   </td>
                   <td style={{ padding: '12px', textAlign: 'right' }}>
                     <div style={{ display: 'flex', gap: '6px', justifyContent: 'flex-end' }}>
+                      <button onClick={() => openAssignModal(w)} className="btn-secondary" title={w.current_site_assignment ? 'Transfer Site' : 'Assign Site'} style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
+                        <ArrowRightLeft size={14} /> {w.current_site_assignment ? 'Transfer' : 'Assign'}
+                      </button>
                       <button onClick={() => setEnrollWorker(w)} className="btn-secondary" title="Enroll Multi-Angle Face Photos" style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
                         <Camera size={14} /> Enroll
                       </button>
                       <button onClick={() => handleOpenEdit(w)} className="btn-secondary" title="Edit Worker" style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
                         <Edit size={14} />
                       </button>
-                      <button onClick={() => handleViewTimeline(w)} className="btn-secondary" style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
+                      <button onClick={() => handleViewTimeline(w)} className="btn-secondary" title="Inspect Worker Details & History" style={{ padding: '6px 10px', minHeight: '34px', fontSize: '0.78rem' }}>
                         <Clock size={14} />
                       </button>
                       <button onClick={() => handleDeleteWorker(w.id)} style={{ background: 'none', border: 'none', color: 'var(--rose-primary)', cursor: 'pointer', padding: '6px' }} aria-label="Delete worker">
@@ -503,6 +637,20 @@ export default function WorkersPage() {
                   <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Joining Date</label>
                   <input type="date" value={formData.joining_date} onChange={(e) => setFormData({ ...formData, joining_date: e.target.value })} className="input-field" required />
                 </div>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Initial Construction Site Assignment (Optional)</label>
+                <select
+                  value={formData.initial_site_id}
+                  onChange={(e) => setFormData({ ...formData, initial_site_id: e.target.value })}
+                  className="input-field"
+                >
+                  <option value="">-- Unassigned (Assign Later) --</option>
+                  {sites.filter((s) => s.status !== 'Inactive').map((s) => (
+                    <option key={s.id} value={s.id}>{s.site_name} ({s.site_id})</option>
+                  ))}
+                </select>
               </div>
 
               <div>
@@ -665,40 +813,222 @@ export default function WorkersPage() {
         </div>
       )}
 
-      {/* Worker Timeline Detail Modal */}
-      {selectedWorker && timelineData && (
+      {/* Assign / Transfer Site Modal */}
+      {assignModalWorker && (
         <div className="sv-modal-backdrop">
-          <div className="glass-panel sv-modal-card">
+          <div className="glass-panel sv-modal-card" style={{ maxWidth: '500px' }}>
+            <button onClick={() => setAssignModalWorker(null)} style={{ position: 'absolute', right: '1.25rem', top: '1.25rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}>
+              <X size={20} />
+            </button>
+            <h2 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '0.35rem' }}>
+              {assignModalWorker.current_site_assignment ? 'Transfer Worker to Another Site' : 'Assign Worker to Construction Site'}
+            </h2>
+            <p style={{ fontSize: '0.84rem', color: 'var(--text-dark-secondary)', marginBottom: '1rem' }}>
+              Worker: <strong>{assignModalWorker.full_name}</strong> ({assignModalWorker.worker_id})
+              {assignModalWorker.current_site_assignment && (
+                <span>
+                  <br />Current Site: <strong>{assignModalWorker.current_site_assignment.site_name} ({assignModalWorker.current_site_assignment.site_id})</strong>
+                </span>
+              )}
+            </p>
+            <form onSubmit={handleAssignOrTransfer} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div>
+                <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Target Construction Site</label>
+                <select
+                  value={assignForm.construction_site}
+                  onChange={(e) => setAssignForm({ ...assignForm, construction_site: e.target.value })}
+                  className="input-field"
+                  required
+                >
+                  <option value="">-- Select Site --</option>
+                  {sites.filter((s) => s.status !== 'Inactive').map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.site_name} ({s.site_id}) - {s.status}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sv-grid-2">
+                <div>
+                  <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Role on Site</label>
+                  <input
+                    type="text"
+                    value={assignForm.assigned_role}
+                    onChange={(e) => setAssignForm({ ...assignForm, assigned_role: e.target.value })}
+                    className="input-field"
+                    required
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Effective Date</label>
+                  <input
+                    type="date"
+                    value={assignForm.start_date}
+                    onChange={(e) => setAssignForm({ ...assignForm, start_date: e.target.value })}
+                    className="input-field"
+                    required
+                  />
+                </div>
+              </div>
+              <div>
+                <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dark-secondary)' }}>Assignment / Transfer Notes</label>
+                <input
+                  type="text"
+                  placeholder="Optional reason or zone note..."
+                  value={assignForm.notes}
+                  onChange={(e) => setAssignForm({ ...assignForm, notes: e.target.value })}
+                  className="input-field"
+                />
+              </div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--text-dark-muted)', padding: '8px 10px', borderRadius: '8px', background: 'rgba(6, 182, 212, 0.08)', border: '1px solid rgba(6, 182, 212, 0.2)' }}>
+                Historical attendance and violations remain preserved under their original site after transfer.
+              </div>
+              <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.25rem' }}>
+                <button type="button" onClick={() => setAssignModalWorker(null)} className="btn-secondary" style={{ flex: 1 }}>Cancel</button>
+                <button type="submit" disabled={assignSubmitting} className="btn-primary" style={{ flex: 1 }}>
+                  {assignSubmitting ? 'Saving...' : assignModalWorker.current_site_assignment ? 'Confirm Transfer' : 'Assign Site'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Enhanced Worker Inspection Modal (Timeline, Site Assignments, Violations, Attendance) */}
+      {selectedWorker && (
+        <div className="sv-modal-backdrop">
+          <div className="glass-panel sv-modal-card" style={{ maxWidth: '680px', maxHeight: '88vh', overflowY: 'auto' }}>
             <button onClick={() => setSelectedWorker(null)} style={{ position: 'absolute', right: '1.25rem', top: '1.25rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}>
               <X size={20} />
             </button>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1.25rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1rem' }}>
               <div style={{ width: '48px', height: '48px', borderRadius: '50%', background: 'linear-gradient(135deg, #06b6d4 0%, #3b82f6 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: '1.2rem', color: '#ffffff' }}>
-                {selectedWorker.full_name[0]}
+                {selectedWorker.full_name?.[0] || 'W'}
               </div>
-              <div>
+              <div style={{ flex: 1 }}>
                 <h2 style={{ fontSize: '1.25rem', fontWeight: 800 }}>{selectedWorker.full_name}</h2>
                 <p style={{ fontSize: '0.84rem', color: 'var(--text-dark-secondary)' }}>
-                  ID: {selectedWorker.worker_id} | {selectedWorker.employee_number || '-'} | {selectedWorker.role}
+                  ID: {selectedWorker.worker_id} | {selectedWorker.employee_number || '-'} | {selectedWorker.role} • {selectedWorker.department}
                 </p>
               </div>
-            </div>
-
-            <h3 style={{ fontSize: '1rem', fontWeight: 700, marginBottom: '0.85rem' }}>Shift & Compliance Timeline</h3>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              {timelineData.timeline_events.length === 0 ? (
-                <p style={{ color: 'var(--text-dark-muted)', fontSize: '0.85rem' }}>No shift activity or violations recorded for this worker.</p>
-              ) : (
-                timelineData.timeline_events.map((ev, idx) => (
-                  <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', padding: '10px 12px', borderRadius: '10px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-dark)' }}>
-                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem', color: 'var(--cyan-primary)', fontWeight: 600 }}>{ev.time}</span>
-                    <span style={{ fontSize: '0.86rem', fontWeight: 600, flex: 1 }}>{ev.title}</span>
-                    <span className="badge badge-amber">{ev.date}</span>
-                  </div>
-                ))
+              {selectedWorker.current_site_assignment && (
+                <span className="badge badge-cyan">{selectedWorker.current_site_assignment.site_name}</span>
               )}
             </div>
+
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '1rem', borderBottom: '1px solid var(--border-dark)', paddingBottom: '0.65rem' }}>
+              {[
+                { id: 'timeline', label: 'Shift Timeline' },
+                { id: 'sites', label: `Site History (${(workerHistoryData?.previous_assignments?.length || 0) + (workerHistoryData?.current_assignment ? 1 : 0)})` },
+                { id: 'violations', label: `Violations (${workerHistoryData?.violations?.length || 0})` },
+                { id: 'attendance', label: `Attendance (${workerHistoryData?.attendances?.length || 0})` },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setDetailTab(t.id)}
+                  className={detailTab === t.id ? 'btn-primary' : 'btn-secondary'}
+                  style={{ padding: '6px 12px', minHeight: '32px', fontSize: '0.78rem' }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {detailTab === 'timeline' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {!timelineData ? (
+                  <p style={{ color: 'var(--text-dark-muted)', fontSize: '0.85rem' }}>Loading timeline...</p>
+                ) : timelineData.timeline_events.length === 0 ? (
+                  <p style={{ color: 'var(--text-dark-muted)', fontSize: '0.85rem' }}>No shift activity or violations recorded for this worker.</p>
+                ) : (
+                  timelineData.timeline_events.map((ev, idx) => (
+                    <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', padding: '10px 12px', borderRadius: '10px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-dark)' }}>
+                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem', color: 'var(--cyan-primary)', fontWeight: 600 }}>{ev.time}</span>
+                      <span style={{ fontSize: '0.86rem', fontWeight: 600, flex: 1 }}>{ev.title}</span>
+                      <span className="badge badge-amber">{ev.date}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {detailTab === 'sites' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {workerHistoryData?.current_assignment ? (
+                  <div style={{ padding: '12px', borderRadius: '10px', background: 'rgba(6, 182, 212, 0.1)', border: '1px solid rgba(6, 182, 212, 0.3)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong>{workerHistoryData.current_assignment.site_name} ({workerHistoryData.current_assignment.site_id})</strong>
+                      <span className="badge badge-emerald">Current Assignment</span>
+                    </div>
+                    <div style={{ fontSize: '0.8rem', color: 'var(--text-dark-secondary)', marginTop: '4px' }}>
+                      Role: {workerHistoryData.current_assignment.assigned_role} • Since {workerHistoryData.current_assignment.start_date}
+                    </div>
+                  </div>
+                ) : (
+                  <p style={{ fontSize: '0.85rem', color: 'var(--text-dark-muted)' }}>No active site assignment.</p>
+                )}
+                {(workerHistoryData?.previous_assignments || []).map((pa) => (
+                  <div key={pa.id} style={{ padding: '10px 12px', borderRadius: '10px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-dark)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong>{pa.site_name} ({pa.site_id})</strong>
+                      <span className="badge badge-amber">{pa.status}</span>
+                    </div>
+                    <div style={{ fontSize: '0.78rem', color: 'var(--text-dark-muted)', marginTop: '3px' }}>
+                      {pa.assigned_role} • {pa.start_date} to {pa.end_date || 'N/A'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {detailTab === 'violations' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {(workerHistoryData?.violations || []).length === 0 ? (
+                  <p style={{ color: 'var(--text-dark-muted)', fontSize: '0.85rem' }}>No violations recorded for this worker.</p>
+                ) : (
+                  workerHistoryData.violations.map((v) => (
+                    <div key={v.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', padding: '10px 12px', borderRadius: '10px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-dark)' }}>
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: '0.86rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <ShieldAlert size={14} color="var(--rose-primary)" /> {v.violation_type}
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-dark-muted)' }}>
+                          Site: {v.site_name_snapshot || v.site_id} • Zone: {v.zone || '-'} • {v.timestamp ? new Date(v.timestamp).toLocaleString() : '-'}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '6px' }}>
+                        <span className="badge badge-rose">{v.severity}</span>
+                        <span className="badge badge-cyan">{v.review_status}</span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {detailTab === 'attendance' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {(workerHistoryData?.attendances || []).length === 0 ? (
+                  <p style={{ color: 'var(--text-dark-muted)', fontSize: '0.85rem' }}>No attendance logs recorded for this worker.</p>
+                ) : (
+                  workerHistoryData.attendances.map((a) => (
+                    <div key={a.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', padding: '10px 12px', borderRadius: '10px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-dark)' }}>
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: '0.86rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <Calendar size={14} color="var(--cyan-primary)" /> {a.date} — {a.site_name_snapshot || a.site_id_snapshot || 'Site'}
+                        </div>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--text-dark-muted)' }}>
+                          In: {a.check_in_time ? new Date(a.check_in_time).toLocaleTimeString() : '-'} • Out: {a.check_out_time ? new Date(a.check_out_time).toLocaleTimeString() : 'Active Shift'}
+                        </div>
+                      </div>
+                      <span className="badge badge-emerald">{a.verification_method}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

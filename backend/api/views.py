@@ -24,15 +24,27 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
 from .models import (
-    Camera, Worker, WorkerFace, Attendance, Shift,
-    Violation, MediaFile, Notification, SystemReport,
-    AISystemConfig, AnalysisJob
+    AdminAuditLog, AISystemConfig, AnalysisJob, Attendance, Camera,
+    ConstructionSite, MediaFile, MonitoringSession, Notification,
+    PPESeverityRule, Shift, SystemReport, Violation, ViolationEvidence,
+    ViolationReview, Worker, WorkerFace, WorkerSiteAssignment,
 )
 from .serializers import (
-    UserSerializer, CameraSerializer, WorkerSerializer, WorkerFaceSerializer,
-    AttendanceSerializer, ShiftSerializer, ViolationSerializer,
-    MediaFileSerializer, NotificationSerializer, SystemReportSerializer,
-    AISystemConfigSerializer, AnalysisJobSerializer
+    AdminAuditLogSerializer, AISystemConfigSerializer, AnalysisJobSerializer,
+    AttendanceSerializer, CameraSerializer, ConstructionSiteSerializer,
+    MediaFileSerializer, MonitoringSessionSerializer, NotificationSerializer,
+    PPESeverityRuleSerializer, ShiftSerializer, SystemReportSerializer,
+    UserSerializer, ViolationSerializer, WorkerFaceSerializer,
+    WorkerSerializer, WorkerSiteAssignmentSerializer,
+)
+from .services import (
+    attendance_site_filter_q,
+    compute_site_compliance_score,
+    record_audit_log,
+    resolve_configured_severity,
+    resolve_site_from_param,
+    safe_delete_unreferenced_evidence,
+    site_filter_q,
 )
 from .security import (
     ALLOWED_IMAGE_EXTENSIONS,
@@ -61,6 +73,13 @@ face_engine = processor.face_recognizer
 
 def _invalidate_dashboard_cache():
     cache.delete('dashboard_stats:all')
+    try:
+        for s in ConstructionSite.objects.only('id', 'site_id', 'site_name'):
+            cache.delete(f"dashboard_stats:{s.pk}")
+            cache.delete(f"dashboard_stats:{s.site_id}")
+            cache.delete(f"dashboard_stats:{s.site_name}")
+    except Exception:
+        pass
 
 
 def _encode_output_image_base64(output_filepath):
@@ -151,10 +170,13 @@ def _save_evidence_snapshot(frame_np, vio_id):
 def _create_violation_with_cooldown(
     *,
     violation_type,
-    severity,
+    severity=None,
     worker=None,
     tracking_id=None,
     camera=None,
+    construction_site=None,
+    monitoring_session=None,
+    zone=None,
     source_file='Live Camera',
     source_type='Live Stream',
     confidence_score=90.0,
@@ -163,13 +185,14 @@ def _create_violation_with_cooldown(
     evidence_frame=None,
     cooldown_seconds=60,
     session_event_key=None,
+    model_version='',
+    ppe_evaluation_snapshot=None,
+    worker_bbox=None,
 ):
     """
-    Atomically logs or extends a grouped Violation + Notification event.
-    - While the same continuous violation persists, updates end_time, duration_seconds,
-      and peak confidence without creating duplicate DB rows.
-    - If a session_event_key closes when the worker becomes compliant, the next
-      violation starts a new Violation record.
+    Atomically logs or extends a grouped Violation + ViolationEvidence + Notification event.
+    - Enforces configurable PPESeverityRule (site-specific -> global -> default).
+    - Preserves immutable AI provenance and site/camera location snapshots.
     """
     now = timezone.now()
     cutoff = now - timedelta(seconds=max(5, int(cooldown_seconds)))
@@ -177,26 +200,36 @@ def _create_violation_with_cooldown(
     w_name_snap = worker.full_name if worker else 'UNIDENTIFIED'
     emp_snap = (worker.employee_number or worker.worker_id) if worker else ''
 
+    resolved_site = construction_site or (camera.construction_site if camera and camera.construction_site else None)
+    if resolved_site is None and camera and camera.site_id:
+        resolved_site = resolve_site_from_param(camera.site_id)
+
+    resolved_severity = resolve_configured_severity(violation_type, construction_site=resolved_site) or severity or 'High'
+
     cam_id_snap = camera.camera_id if camera else ''
     cam_name_snap = camera.camera_name if camera else ''
-    site_id = camera.site_id if camera else ''
+    site_id_str = (resolved_site.site_name if resolved_site else (camera.site_id if camera else ''))
+    site_name_str = (resolved_site.site_name if resolved_site else site_id_str)
     building = camera.building if camera else ''
     floor = camera.floor if camera else ''
-    zone = camera.zone if camera else ''
+    zone_str = zone or (camera.zone if camera else '')
 
     active_vio_pk = cache.get(session_event_key) if session_event_key else None
 
     with transaction.atomic():
         existing = None
         if active_vio_pk:
-            existing = Violation.objects.select_for_update().filter(pk=active_vio_pk, status='Pending').first()
+            existing = Violation.objects.select_for_update().filter(pk=active_vio_pk, status='Pending', is_archived=False).first()
         if existing is None:
             dedup_qs = Violation.objects.select_for_update().filter(
                 status='Pending',
+                is_archived=False,
                 violation_type=violation_type,
                 camera_id_snapshot=cam_id_snap,
                 timestamp__gte=cutoff,
             )
+            if resolved_site is not None:
+                dedup_qs = dedup_qs.filter(Q(construction_site=resolved_site) | Q(construction_site__isnull=True, site_id=site_id_str))
             if worker:
                 dedup_qs = dedup_qs.filter(worker=worker)
             elif tracking_id:
@@ -231,14 +264,22 @@ def _create_violation_with_cooldown(
             employee_number_snapshot=emp_snap,
             violation_type=violation_type,
             violation_description=sanitize_text(description, max_len=500),
-            severity=severity,
+            severity=resolved_severity,
+            ai_detected_type=violation_type,
+            ai_confidence_score=round(float(confidence_score), 1),
+            model_version=sanitize_text(model_version, max_len=80),
+            ppe_evaluation_snapshot=ppe_evaluation_snapshot,
+            worker_bbox=worker_bbox,
+            construction_site=resolved_site,
+            site_name_snapshot=site_name_str,
+            monitoring_session=monitoring_session,
             camera=camera,
             camera_id_snapshot=cam_id_snap,
             camera_name_snapshot=cam_name_snap,
-            site_id=site_id,
+            site_id=site_id_str,
             building=building,
             floor=floor,
-            zone=zone,
+            zone=zone_str,
             source_file=sanitize_text(source_file, max_len=250),
             source_type=sanitize_text(source_type, max_len=50),
             start_time=now,
@@ -251,10 +292,19 @@ def _create_violation_with_cooldown(
             review_status='Pending Review',
         )
 
+        if ev_path or ppe_evaluation_snapshot or worker_bbox:
+            ViolationEvidence.objects.create(
+                violation=vio,
+                file_path=ev_path,
+                worker_bbox=worker_bbox,
+                ppe_snapshot=ppe_evaluation_snapshot,
+                missing_ppe_category=ViolationSerializer.get_missing_ppe_category(vio),
+            )
+
         if session_event_key:
             cache.set(session_event_key, vio.pk, timeout=max(30, int(cooldown_seconds)))
 
-        loc_str = f" at {site_id} / {zone} ({cam_id_snap})" if cam_id_snap else f" on {source_file}"
+        loc_str = f" at {site_name_str or site_id_str} / {zone_str} ({cam_id_snap})" if (cam_id_snap or site_name_str) else f" on {source_file}"
         Notification.objects.create(
             violation=vio,
             message=f"Safety Alert: {vio.violation_type} [{w_name_snap}]{loc_str} (Severity: {vio.severity})",
@@ -576,28 +626,60 @@ def ai_system_config(request):
 # --- CAMERA & LOCATION MANAGEMENT ---
 
 class CameraViewSet(viewsets.ModelViewSet):
-    queryset = Camera.objects.all().order_by('camera_id')
+    queryset = Camera.objects.select_related('construction_site').all().order_by('camera_id')
     serializer_class = CameraSerializer
     permission_classes = [permissions.IsAdminUser]
 
     def list(self, request, *args, **kwargs):
         qs = self.get_queryset()
-        site = request.query_params.get('site_id')
+        site = request.query_params.get('site_id') or request.query_params.get('construction_site')
         purpose = request.query_params.get('purpose')
         cam_status = request.query_params.get('status')
-        if site:
-            qs = qs.filter(site_id__icontains=site.strip())
+        if site and site != 'All':
+            site_obj = resolve_site_from_param(site)
+            if site_obj:
+                qs = qs.filter(Q(construction_site=site_obj) | Q(construction_site__isnull=True, site_id__iexact=site_obj.site_name))
+            else:
+                qs = qs.filter(site_id__icontains=site.strip())
         if purpose:
             qs = qs.filter(purpose=purpose.strip())
         if cam_status:
             qs = qs.filter(status=cam_status.strip())
         return _paginate_if_requested(request, qs, CameraSerializer)
 
+    def perform_create(self, serializer):
+        site_obj = serializer.validated_data.get('construction_site')
+        if site_obj is None and serializer.validated_data.get('site_id'):
+            site_obj = resolve_site_from_param(serializer.validated_data.get('site_id'))
+        cam = serializer.save(construction_site=site_obj) if site_obj else serializer.save()
+        record_audit_log(
+            self.request.user,
+            'CAMERA_ADDED',
+            target_model='Camera',
+            target_id=cam.camera_id,
+            description=f"Added monitoring source {cam.camera_id} ({cam.camera_type}) at {cam.site_id}",
+        )
+        _invalidate_dashboard_cache()
+
+    def perform_update(self, serializer):
+        site_obj = serializer.validated_data.get('construction_site')
+        if site_obj is None and serializer.validated_data.get('site_id'):
+            site_obj = resolve_site_from_param(serializer.validated_data.get('site_id'))
+        cam = serializer.save(construction_site=site_obj) if site_obj else serializer.save()
+        record_audit_log(
+            self.request.user,
+            'CAMERA_UPDATED',
+            target_model='Camera',
+            target_id=cam.camera_id,
+            description=f"Updated monitoring source {cam.camera_id} ({cam.status})",
+        )
+        _invalidate_dashboard_cache()
+
 
 # --- WORKER MANAGEMENT & MULTI-IMAGE BIOMETRIC ENROLLMENT ---
 
 class WorkerViewSet(viewsets.ModelViewSet):
-    queryset = Worker.objects.prefetch_related('registered_faces').all().order_by('-created_at')
+    queryset = Worker.objects.prefetch_related('registered_faces', 'site_assignments__construction_site').all().order_by('-created_at')
     serializer_class = WorkerSerializer
     permission_classes = [permissions.IsAdminUser]
 
@@ -605,6 +687,7 @@ class WorkerViewSet(viewsets.ModelViewSet):
         qs = self.get_queryset()
         search = request.query_params.get('search', '').strip()
         dept = request.query_params.get('department', '').strip()
+        site_param = request.query_params.get('site_id', '').strip()
         is_active = request.query_params.get('is_active')
         if search:
             qs = qs.filter(
@@ -615,6 +698,10 @@ class WorkerViewSet(viewsets.ModelViewSet):
             )
         if dept:
             qs = qs.filter(department=dept)
+        if site_param and site_param != 'All':
+            site_obj = resolve_site_from_param(site_param)
+            if site_obj:
+                qs = qs.filter(site_assignments__construction_site=site_obj, site_assignments__status='Active').distinct()
         if is_active in ('true', 'false'):
             qs = qs.filter(is_active=(is_active == 'true'))
         return _paginate_if_requested(request, qs, WorkerSerializer)
@@ -979,11 +1066,15 @@ def mark_face_attendance(request):
         today = timezone.localdate()
         now = timezone.now()
         cam_id_snap = camera.camera_id if camera else ''
+        att_site = _resolve_attendance_site(request, matched_worker, camera)
         defaults = {
             'worker_name_snapshot': matched_worker.full_name,
             'employee_number_snapshot': matched_worker.employee_number or matched_worker.worker_id,
             'attendance_mode': 'FACE_RECOGNITION',
             'marked_by': request.user.username,
+            'construction_site': att_site,
+            'site_id_snapshot': att_site.site_id if att_site else (camera.site_id if camera else ''),
+            'site_name_snapshot': att_site.site_name if att_site else (camera.site_id if camera else ''),
         }
 
         def _mutate_face_att(attendance):
@@ -1006,6 +1097,10 @@ def mark_face_attendance(request):
                 attendance.entry_camera = camera
                 attendance.entry_camera_id_snapshot = cam_id_snap
                 attendance.entry_confidence = round(float(score), 1)
+                if attendance.construction_site is None and att_site is not None:
+                    attendance.construction_site = att_site
+                    attendance.site_id_snapshot = att_site.site_id
+                    attendance.site_name_snapshot = att_site.site_name
                 attendance.save()
                 msg = f"Check-In Successful for {matched_worker.full_name} ({matched_worker.worker_id})"
             else:
@@ -1090,6 +1185,22 @@ def mark_face_attendance(request):
 mark_face_attendance.throttle_scope = 'ai_inference'
 
 
+def _resolve_attendance_site(request, worker, camera):
+    """Resolves immutable Attendance site context: explicit site_id -> camera's site -> worker's active assignment."""
+    explicit = resolve_site_from_param(request.data.get('site_id') or request.data.get('construction_site'))
+    if explicit is not None:
+        return explicit
+    if camera is not None and camera.construction_site is not None:
+        return camera.construction_site
+    if worker is not None:
+        active_assign = WorkerSiteAssignment.objects.select_related('construction_site').filter(
+            worker=worker, status='Active'
+        ).first()
+        if active_assign:
+            return active_assign.construction_site
+    return None
+
+
 @api_view(['POST'])
 @permission_classes([permissions.IsAdminUser])
 def mark_manual_attendance(request):
@@ -1130,11 +1241,15 @@ def mark_manual_attendance(request):
     today = timezone.localdate()
     now = timezone.now()
     cam_id_snap = camera.camera_id if camera else 'ADMIN-MANUAL'
+    att_site = _resolve_attendance_site(request, worker, camera)
     defaults = {
         'worker_name_snapshot': worker.full_name,
         'employee_number_snapshot': worker.employee_number or worker.worker_id,
         'attendance_mode': 'Manual',
         'marked_by': request.user.username,
+        'construction_site': att_site,
+        'site_id_snapshot': att_site.site_id if att_site else (camera.site_id if camera else ''),
+        'site_name_snapshot': att_site.site_name if att_site else (camera.site_id if camera else ''),
     }
 
     def _mutate_manual_att(attendance):
@@ -1154,6 +1269,10 @@ def mark_manual_attendance(request):
             attendance.entry_camera_id_snapshot = cam_id_snap
             attendance.worker_name_snapshot = worker.full_name
             attendance.employee_number_snapshot = worker.employee_number or worker.worker_id
+            if attendance.construction_site is None and att_site is not None:
+                attendance.construction_site = att_site
+                attendance.site_id_snapshot = att_site.site_id
+                attendance.site_name_snapshot = att_site.site_name
             attendance.save()
             msg = f"Manual Check-In recorded for {worker.full_name} ({worker.worker_id}) by {request.user.username}."
         else:
@@ -1201,16 +1320,20 @@ def mark_manual_attendance(request):
 @api_view(['GET'])
 @permission_classes([permissions.IsAdminUser])
 def list_attendance(request):
-    qs = Attendance.objects.select_related('worker', 'entry_camera', 'exit_camera').all().order_by('-date', '-entry_time')
+    qs = Attendance.objects.select_related('worker', 'construction_site', 'entry_camera', 'exit_camera').all().order_by('-date', '-entry_time')
     date_filter = request.query_params.get('date')
     worker_id = request.query_params.get('worker_id')
     status_filter = request.query_params.get('status')
+    site_param = request.query_params.get('site_id')
     if date_filter:
         qs = qs.filter(date=date_filter)
     if worker_id:
         qs = qs.filter(worker__worker_id=worker_id)
     if status_filter and status_filter != 'ALL':
         qs = qs.filter(status=status_filter)
+    if site_param and site_param not in ('All', 'all', 'ALL'):
+        site_obj = resolve_site_from_param(site_param)
+        qs = qs.filter(attendance_site_filter_q(site_obj, site_param))
     return _paginate_if_requested(request, qs, AttendanceSerializer)
 
 
@@ -1223,6 +1346,8 @@ def analyze_image(request):
     image_file = request.FILES.get('image')
     image_name = request.data.get('image_name')
     camera = _resolve_camera(request)
+    site_obj = resolve_site_from_param(request.data.get('site_id') or request.data.get('construction_site')) or (camera.construction_site if camera else None)
+    explicit_zone = sanitize_text(request.data.get('zone', ''), max_len=80) or (camera.zone if camera else '')
     record_violations = str(request.data.get('record_violations', 'false')).lower() in ('true', '1', 'yes')
 
     media_obj = None
@@ -1284,6 +1409,7 @@ def analyze_image(request):
 
         if record_violations and res.get('violations'):
             workers_by_idx = {f"Worker #{w['worker_id']}": w for w in res.get('workers_analysis', [])}
+            model_ver = (res.get('model_info') or {}).get('model_name', '')
             for v in res['violations']:
                 w_meta = workers_by_idx.get(v.get('worker_id'), {})
                 w_obj = Worker.objects.filter(pk=w_meta.get('worker_pk')).first() if w_meta.get('worker_pk') else None
@@ -1292,12 +1418,17 @@ def analyze_image(request):
                     severity=v.get('severity', 'High'),
                     worker=w_obj,
                     camera=camera,
+                    construction_site=site_obj,
+                    zone=explicit_zone,
                     source_file=camera.camera_id if camera else source_label,
                     source_type='Static Image Analysis',
                     confidence_score=w_meta.get('confidence', 85.0),
                     description=v.get('detail', ''),
                     evidence_image_path=res.get('output_url') or '',
                     cooldown_seconds=10,
+                    model_version=model_ver,
+                    ppe_evaluation_snapshot=w_meta.get('ppe'),
+                    worker_bbox=w_meta.get('box'),
                 )
 
         return Response(res)
@@ -1452,6 +1583,19 @@ def analyze_video_frame(request):
     video_name = request.data.get('video_name', 'construction_1.mp4')
     stream_url = request.data.get('stream_url')
     camera = _resolve_camera(request)
+    mon_sess_id = request.data.get('monitoring_session_id') or request.data.get('session_id')
+    mon_session = (
+        MonitoringSession.objects.select_related('construction_site', 'camera').filter(session_id=str(mon_sess_id).strip(), status='Active').first()
+        if mon_sess_id else None
+    )
+    if mon_session is not None:
+        camera = camera or mon_session.camera
+        site_obj = mon_session.construction_site or (camera.construction_site if camera else None)
+        explicit_zone = mon_session.zone or (camera.zone if camera else '')
+    else:
+        site_obj = resolve_site_from_param(request.data.get('site_id') or request.data.get('construction_site')) or (camera.construction_site if camera else None)
+        explicit_zone = sanitize_text(request.data.get('zone', ''), max_len=80) or (camera.zone if camera else '')
+
     record_violations = str(request.data.get('record_violations', 'true')).lower() in ('true', '1', 'yes')
     include_frame_b64 = str(request.data.get('include_frame_b64', 'true')).lower() not in ('false', '0', 'no')
 
@@ -1497,7 +1641,8 @@ def analyze_video_frame(request):
     cooldown_secs = cfg.violation_cooldown_seconds if cfg else 60
 
     enrolled = list(Worker.objects.filter(is_active=True, face_enrolled=True).prefetch_related('registered_faces'))
-    session_key = f"user:{request.user.id}:{camera.camera_id if camera else source_name}"
+    site_key_part = site_obj.site_id if site_obj else 'DEFAULT'
+    session_key = f"user:{request.user.id}:{mon_session.session_id if mon_session else site_key_part}:{camera.camera_id if camera else source_name}"
 
     res = processor.process_video_frame(
         frame,
@@ -1519,10 +1664,14 @@ def analyze_video_frame(request):
     session_events_key = f"vio_sess:{s_slug}"
     session_events = cache.get(session_events_key) or {}  # {ev_cache_key: {'pk': int, 'actor_key': str, 'missed': int}}
 
+    workers_by_idx = {f"Worker #{w['worker_id']}": w for w in res.get('workers_analysis', [])}
+    model_ver = (res.get('model_info') or {}).get('model_name', '')
+
     active_violation_keys = set()
     if record_violations and res.get('violations'):
         for v in res['violations']:
             w_obj = Worker.objects.filter(pk=v.get('worker_pk')).first() if v.get('worker_pk') else None
+            w_meta = workers_by_idx.get(v.get('worker_id'), {})
             v_type = v.get('type', 'Helmet Missing')
             if v_type not in dict(Violation.VIOLATION_TYPES):
                 v_type = 'Fire Hazard' if 'Fire' in v_type or 'Smoke' in v_type else 'Helmet Missing'
@@ -1536,20 +1685,28 @@ def analyze_video_frame(request):
                 worker=w_obj,
                 tracking_id=v.get('tracking_id'),
                 camera=camera,
+                construction_site=site_obj,
+                monitoring_session=mon_session,
+                zone=explicit_zone,
                 source_file=camera.camera_id if camera else source_name,
-                source_type='Live CCTV Monitor',
+                source_type=mon_session.source_type if mon_session else 'Live CCTV Monitor',
                 confidence_score=v.get('confidence', 90.0),
                 description=v.get('detail', ''),
                 evidence_frame=res['annotated_frame'],
                 cooldown_seconds=cooldown_secs,
                 session_event_key=ev_cache_key,
+                model_version=model_ver,
+                ppe_evaluation_snapshot=w_meta.get('ppe'),
+                worker_bbox=w_meta.get('box'),
             )
             session_events[ev_cache_key] = {'pk': vio_obj.pk, 'actor_key': actor_key, 'missed': 0}
             recorded_violations.append({
                 'violation_id': vio_obj.violation_id,
                 'violation_type': vio_obj.violation_type,
+                'severity': vio_obj.severity,
                 'missing_ppe_category': ViolationSerializer.get_missing_ppe_category(vio_obj),
                 'worker_id': vio_obj.worker.worker_id if vio_obj.worker else vio_obj.worker_id_snapshot,
+                'site_name': vio_obj.site_name_snapshot or vio_obj.site_id,
                 'created': created,
                 'duration_seconds': vio_obj.duration_seconds,
             })
@@ -1617,12 +1774,42 @@ def analyze_video_frame(request):
     else:
         stage_diag['violations_saved'] = 'none'
 
+    # Tally real evaluated PPE observations (PRESENT + MISSING only; strictly excludes UNKNOWN) into MonitoringSession
+    if mon_session is not None:
+        eval_inc = 0
+        comp_inc = 0
+        for wa in res.get('workers_analysis', []):
+            for p_info in (wa.get('ppe') or {}).values():
+                disp = p_info.get('display_status') if isinstance(p_info, dict) else None
+                if disp == 'PRESENT':
+                    eval_inc += 1
+                    comp_inc += 1
+                elif disp == 'MISSING':
+                    eval_inc += 1
+        mon_session.frames_processed += 1
+        mon_session.evaluated_ppe_observations += eval_inc
+        mon_session.compliant_ppe_observations += comp_inc
+        mon_session.violations_detected += len(created_vios)
+        mon_session.save(update_fields=[
+            'frames_processed', 'evaluated_ppe_observations',
+            'compliant_ppe_observations', 'violations_detected',
+        ])
+    if site_obj is not None:
+        ConstructionSite.objects.filter(pk=site_obj.pk).update(last_monitoring_activity=timezone.now())
+
     return Response({
         'frame_b64': f"data:image/jpeg;base64,{frame_b64}" if frame_b64 else None,
         'frame_width': res.get('frame_width', frame.shape[1]),
         'frame_height': res.get('frame_height', frame.shape[0]),
         'source_name': source_name,
-        'camera_location': camera.location_snapshot() if camera else None,
+        'monitoring_session_id': mon_session.session_id if mon_session else None,
+        'camera_location': camera.location_snapshot() if camera else (
+            {
+                'site_id': site_obj.site_id,
+                'site_name': site_obj.site_name,
+                'zone': explicit_zone,
+            } if site_obj else None
+        ),
         'detections': res['detections'],
         'violations': res['violations'],
         'workers_analysis': res['workers_analysis'],
@@ -1645,32 +1832,87 @@ analyze_video_frame.throttle_scope = 'ai_inference'
 # --- VIOLATION & ALERT VIEWS ---
 
 class ViolationViewSet(viewsets.ModelViewSet):
-    queryset = Violation.objects.select_related('worker', 'camera').all().order_by('-timestamp')
+    queryset = Violation.objects.select_related('worker', 'camera', 'construction_site').prefetch_related('evidence_records', 'reviews').all().order_by('-timestamp')
     serializer_class = ViolationSerializer
     permission_classes = [permissions.IsAdminUser]
 
-    def list(self, request, *args, **kwargs):
-        qs = self.get_queryset()
+    def _apply_filters(self, qs, params):
+        archived_mode = str(params.get('archived', 'active')).lower()
+        if archived_mode == 'archived':
+            qs = qs.filter(is_archived=True)
+        elif archived_mode != 'all':
+            qs = qs.filter(is_archived=False)
+
+        site_param = params.get('site_id') or params.get('construction_site')
+        if site_param and site_param not in ('All', 'all', 'ALL'):
+            site_obj = resolve_site_from_param(site_param)
+            qs = qs.filter(site_filter_q(site_obj, site_param))
+
         for param, field in (
             ('severity', 'severity'),
             ('status', 'status'),
             ('review_status', 'review_status'),
             ('violation_type', 'violation_type'),
-            ('site_id', 'site_id'),
             ('zone', 'zone'),
             ('camera_id', 'camera_id_snapshot'),
         ):
-            val = request.query_params.get(param)
+            val = params.get(param)
             if val and val != 'All':
                 qs = qs.filter(**{field: val})
-        worker_id = request.query_params.get('worker_id')
-        if worker_id:
-            qs = qs.filter(Q(worker__worker_id=worker_id) | Q(worker_id_snapshot=worker_id))
+
+        worker_id = params.get('worker_id')
+        if worker_id and worker_id != 'All':
+            if worker_id == 'UNIDENTIFIED':
+                qs = qs.filter(worker__isnull=True)
+            else:
+                qs = qs.filter(Q(worker__worker_id=worker_id) | Q(worker_id_snapshot=worker_id))
+
+        date_from = params.get('date_from')
+        if date_from:
+            try:
+                d_from = datetime.strptime(str(date_from)[:10], '%Y-%m-%d').date()
+                qs = qs.filter(timestamp__date__gte=d_from)
+            except ValueError:
+                pass
+        date_to = params.get('date_to')
+        if date_to:
+            try:
+                d_to = datetime.strptime(str(date_to)[:10], '%Y-%m-%d').date()
+                qs = qs.filter(timestamp__date__lte=d_to)
+            except ValueError:
+                pass
+
+        search = (params.get('search') or '').strip()
+        if search:
+            qs = qs.filter(
+                Q(violation_id__icontains=search)
+                | Q(worker_id_snapshot__icontains=search)
+                | Q(worker_name_snapshot__icontains=search)
+                | Q(violation_type__icontains=search)
+                | Q(site_name_snapshot__icontains=search)
+                | Q(site_id__icontains=search)
+                | Q(camera_id_snapshot__icontains=search)
+                | Q(zone__icontains=search)
+                | Q(tracking_id__icontains=search)
+            )
+
+        allowed_ordering = {
+            '-timestamp', 'timestamp', '-confidence_score', 'confidence_score',
+            'severity', '-severity', 'violation_type', '-violation_type',
+        }
+        ordering = params.get('ordering', '-timestamp')
+        if ordering in allowed_ordering:
+            qs = qs.order_by(ordering, '-id')
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        qs = self._apply_filters(self.get_queryset(), request.query_params)
         return _paginate_if_requested(request, qs, ViolationSerializer)
 
     @action(detail=True, methods=['post'])
     def resolve(self, request, pk=None):
         violation = self.get_object()
+        prev = violation.review_status
         violation.status = 'Resolved'
         violation.review_status = 'Resolved'
         violation.resolved_at = timezone.now()
@@ -1678,16 +1920,31 @@ class ViolationViewSet(viewsets.ModelViewSet):
         if request.data.get('review_notes'):
             violation.review_notes = sanitize_text(request.data.get('review_notes'), max_len=500)
         violation.save()
+        ViolationReview.objects.create(
+            violation=violation,
+            reviewed_by=request.user,
+            reviewed_by_username=request.user.username,
+            decision='Resolved',
+            previous_status=prev,
+            notes=violation.review_notes,
+            ai_preserved_type=violation.ai_detected_type or violation.violation_type,
+            ai_preserved_confidence=violation.ai_confidence_score,
+        )
+        record_audit_log(
+            request.user, 'VIOLATION_REVIEWED', 'Violation', violation.violation_id,
+            f"Resolved violation {violation.violation_id}",
+        )
         _invalidate_dashboard_cache()
         return Response({'message': f'Violation {violation.violation_id} marked as resolved.', 'violation': ViolationSerializer(violation).data})
 
     @action(detail=True, methods=['post'])
     def review(self, request, pk=None):
         """
-        Allows administrators to Confirm, Reject, or Resolve a violation AND
-        reassign or clear worker identity for uncertain/unidentified violations.
+        Allows administrators to Confirm, mark False Positive, Reject, or Resolve a violation AND
+        reassign or clear worker identity while strictly preserving original AI detection outputs.
         """
         violation = self.get_object()
+        prev_status = violation.review_status
         new_review_status = request.data.get('review_status', violation.review_status)
         if new_review_status not in dict(Violation.REVIEW_STATUS_CHOICES):
             return Response({'error': 'Invalid review_status.'}, status=400)
@@ -1709,20 +1966,174 @@ class ViolationViewSet(viewsets.ModelViewSet):
                 violation.employee_number_snapshot = worker.employee_number or worker.worker_id
 
         violation.review_status = new_review_status
-        violation.status = 'Resolved' if new_review_status in ('Resolved', 'Rejected') else 'Pending'
+        violation.status = 'Resolved' if new_review_status in ('Resolved', 'Rejected', 'False Positive') else 'Pending'
         violation.review_notes = sanitize_text(request.data.get('review_notes', violation.review_notes), max_len=500)
         violation.resolved_by = request.user.username
         if violation.status == 'Resolved':
             violation.resolved_at = timezone.now()
         violation.save()
+
+        ViolationReview.objects.create(
+            violation=violation,
+            reviewed_by=request.user,
+            reviewed_by_username=request.user.username,
+            decision=new_review_status,
+            previous_status=prev_status,
+            notes=violation.review_notes,
+            ai_preserved_type=violation.ai_detected_type or violation.violation_type,
+            ai_preserved_confidence=violation.ai_confidence_score,
+        )
+        record_audit_log(
+            request.user, 'VIOLATION_REVIEWED', 'Violation', violation.violation_id,
+            f"Reviewed {violation.violation_id}: {prev_status} -> {new_review_status}",
+            details={'ai_preserved_type': violation.ai_detected_type, 'worker_id': violation.worker_id_snapshot},
+        )
         _invalidate_dashboard_cache()
         return Response(ViolationSerializer(violation).data)
+
+    @action(detail=True, methods=['post'])
+    def archive(self, request, pk=None):
+        vio = self.get_object()
+        if not vio.is_archived:
+            vio.is_archived = True
+            vio.archived_at = timezone.now()
+            vio.archived_by = request.user.username
+            vio.save(update_fields=['is_archived', 'archived_at', 'archived_by'])
+            record_audit_log(
+                request.user, 'VIOLATION_ARCHIVED', 'Violation', vio.violation_id,
+                f"Archived violation {vio.violation_id} (site: {vio.site_name_snapshot or vio.site_id})",
+            )
+            _invalidate_dashboard_cache()
+        return Response({'message': f'Violation {vio.violation_id} archived safely.', 'violation': ViolationSerializer(vio).data})
+
+    @action(detail=True, methods=['post'])
+    def restore(self, request, pk=None):
+        vio = self.get_object()
+        if vio.is_archived:
+            vio.is_archived = False
+            vio.archived_at = None
+            vio.archived_by = ''
+            vio.save(update_fields=['is_archived', 'archived_at', 'archived_by'])
+            record_audit_log(
+                request.user, 'VIOLATION_RESTORED', 'Violation', vio.violation_id,
+                f"Restored archived violation {vio.violation_id}",
+            )
+            _invalidate_dashboard_cache()
+        return Response({'message': f'Violation {vio.violation_id} restored.', 'violation': ViolationSerializer(vio).data})
+
+    def destroy(self, request, *args, **kwargs):
+        vio = self.get_object()
+        permanent = str(request.query_params.get('permanent', 'false')).lower() == 'true'
+        if not permanent:
+            if not vio.is_archived:
+                vio.is_archived = True
+                vio.archived_at = timezone.now()
+                vio.archived_by = request.user.username
+                vio.save(update_fields=['is_archived', 'archived_at', 'archived_by'])
+                record_audit_log(
+                    request.user, 'VIOLATION_ARCHIVED', 'Violation', vio.violation_id,
+                    f"Soft-deleted (archived) violation {vio.violation_id}",
+                )
+                _invalidate_dashboard_cache()
+            return Response({'message': f'Violation {vio.violation_id} moved to archive. Workers, attendance, and sites unaffected.', 'archived': True})
+
+        if not vio.is_archived:
+            return Response({'error': 'Violations must be archived before permanent deletion.'}, status=400)
+
+        vio_code = vio.violation_id
+        ev_paths = [vio.evidence_image_path, str(vio.snapshot.name) if vio.snapshot else '']
+        ev_paths.extend(list(vio.evidence_records.values_list('file_path', flat=True)))
+        vio.delete()
+        deleted_files = safe_delete_unreferenced_evidence(ev_paths)
+        record_audit_log(
+            request.user, 'VIOLATION_DELETED', 'Violation', vio_code,
+            f"Permanently deleted archived violation {vio_code}",
+            details={'deleted_violation_ids': [vio_code], 'unreferenced_files_removed': deleted_files},
+        )
+        _invalidate_dashboard_cache()
+        return Response({'message': f'Archived violation {vio_code} permanently deleted.', 'deleted_files': deleted_files})
+
+    @action(detail=False, methods=['post'], url_path='bulk-action')
+    def bulk_action(self, request):
+        """
+        Selective Violation Archival, Restoration, and Permanent Deletion of Archived records.
+        Accepts explicit `ids` or `apply_filters: true` with filter fields.
+        NEVER cascades to workers, face embeddings, attendance, cameras, or sites.
+        """
+        action_name = request.data.get('action')
+        if action_name not in ('archive', 'restore', 'delete_archived'):
+            return Response({'error': "Invalid bulk action. Expected 'archive', 'restore', or 'delete_archived'."}, status=400)
+
+        ids = request.data.get('ids') or []
+        apply_filters = bool(request.data.get('apply_filters'))
+        qs = Violation.objects.all()
+
+        if ids:
+            qs = qs.filter(Q(pk__in=[i for i in ids if str(i).isdigit()]) | Q(violation_id__in=[str(i) for i in ids]))
+        elif apply_filters:
+            filter_params = dict(request.data.get('filters') or request.data)
+            if action_name == 'archive':
+                filter_params['archived'] = 'active'
+            elif action_name in ('restore', 'delete_archived'):
+                filter_params['archived'] = 'archived'
+            qs = self._apply_filters(qs, filter_params)
+        else:
+            return Response({'error': 'Provide selected record ids or apply_filters=true.'}, status=400)
+
+        if action_name == 'archive':
+            target_qs = qs.filter(is_archived=False)
+            affected_ids = list(target_qs.values_list('violation_id', flat=True))
+            now = timezone.now()
+            count = target_qs.update(is_archived=True, archived_at=now, archived_by=request.user.username)
+            if count:
+                record_audit_log(
+                    request.user, 'VIOLATION_ARCHIVED', 'Violation', f"BULK({count})",
+                    f"Archived {count} selected violation(s)",
+                    details={'affected_violation_ids': affected_ids[:100]},
+                )
+                _invalidate_dashboard_cache()
+            return Response({'action': 'archive', 'affected_count': count, 'violation_ids': affected_ids})
+
+        if action_name == 'restore':
+            target_qs = qs.filter(is_archived=True)
+            affected_ids = list(target_qs.values_list('violation_id', flat=True))
+            count = target_qs.update(is_archived=False, archived_at=None, archived_by='')
+            if count:
+                record_audit_log(
+                    request.user, 'VIOLATION_RESTORED', 'Violation', f"BULK({count})",
+                    f"Restored {count} archived violation(s)",
+                    details={'affected_violation_ids': affected_ids[:100]},
+                )
+                _invalidate_dashboard_cache()
+            return Response({'action': 'restore', 'affected_count': count, 'violation_ids': affected_ids})
+
+        # Permanent deletion ONLY allowed on archived records with explicit confirmation
+        if not bool(request.data.get('confirm_permanent')):
+            return Response({'error': 'Explicit confirm_permanent=true is required to permanently delete archived violations.'}, status=400)
+
+        archived_qs = qs.filter(is_archived=True)
+        affected_ids = list(archived_qs.values_list('violation_id', flat=True))
+        ev_paths = list(archived_qs.values_list('evidence_image_path', flat=True))
+        ev_paths.extend(list(ViolationEvidence.objects.filter(violation__in=archived_qs).values_list('file_path', flat=True)))
+        count = archived_qs.count()
+        if count > 0:
+            archived_qs.delete()
+            deleted_files = safe_delete_unreferenced_evidence(ev_paths)
+            record_audit_log(
+                request.user, 'VIOLATION_DELETED', 'Violation', f"PURGE({count})",
+                f"Permanently deleted {count} archived violation(s)",
+                details={'deleted_violation_ids': affected_ids[:100], 'deleted_files_count': len(deleted_files)},
+            )
+            _invalidate_dashboard_cache()
+        else:
+            deleted_files = []
+        return Response({'action': 'delete_archived', 'affected_count': count, 'violation_ids': affected_ids, 'deleted_files': deleted_files})
 
 
 @api_view(['GET'])
 @permission_classes([permissions.IsAdminUser])
 def get_notifications(request):
-    notifications = Notification.objects.select_related('violation', 'violation__worker', 'violation__camera').all().order_by('-created_at')[:20]
+    notifications = Notification.objects.select_related('violation', 'violation__worker', 'violation__camera').filter(violation__is_archived=False).order_by('-created_at')[:20]
     return Response(NotificationSerializer(notifications, many=True).data)
 
 
@@ -1732,38 +2143,49 @@ def get_notifications(request):
 @permission_classes([permissions.IsAdminUser])
 def dashboard_stats(request):
     site_filter = request.query_params.get('site_id', 'all')
-    cache_key = f"dashboard_stats:{site_filter}"
+    site_obj = resolve_site_from_param(site_filter)
+    cache_key = f"dashboard_stats:{site_obj.pk if site_obj else site_filter}"
     cached = cache.get(cache_key)
     if cached is not None:
         return Response(cached)
 
-    total_workers = Worker.objects.count()
-    active_workers = Worker.objects.filter(is_active=True).count()
-    enrolled_workers = Worker.objects.filter(face_enrolled=True).count()
     today = timezone.localdate()
+    total_sites = ConstructionSite.objects.count()
+    active_sites = ConstructionSite.objects.filter(status='Active').count()
+    total_cameras = Camera.objects.filter(status='Active').count()
+    active_monitoring_sessions = MonitoringSession.objects.filter(status='Active').count()
 
-    attendances_today = Attendance.objects.filter(date=today)
+    if site_obj is not None:
+        assigned_worker_ids = WorkerSiteAssignment.objects.filter(construction_site=site_obj, status='Active').values_list('worker_id', flat=True)
+        total_workers = Worker.objects.filter(pk__in=assigned_worker_ids).count()
+        active_workers = Worker.objects.filter(pk__in=assigned_worker_ids, is_active=True).count()
+        enrolled_workers = Worker.objects.filter(pk__in=assigned_worker_ids, face_enrolled=True).count()
+        attendances_today = Attendance.objects.filter(date=today).filter(attendance_site_filter_q(site_obj))
+        total_cameras = Camera.objects.filter(status='Active').filter(
+            Q(construction_site=site_obj) | Q(construction_site__isnull=True, site_id__iexact=site_obj.site_name)
+        ).count()
+    else:
+        total_workers = Worker.objects.count()
+        active_workers = Worker.objects.filter(is_active=True).count()
+        enrolled_workers = Worker.objects.filter(face_enrolled=True).count()
+        attendances_today = Attendance.objects.filter(date=today)
+
     active_shifts = attendances_today.filter(status='Present').count()
     completed_shifts = attendances_today.filter(status='Completed').count()
     workers_on_site = active_shifts
+    today_attendance_total = attendances_today.count()
 
-    vio_qs = Violation.objects.select_related('worker', 'camera')
-    if site_filter != 'all':
-        vio_qs = vio_qs.filter(site_id=site_filter)
+    vio_qs = Violation.objects.select_related('worker', 'camera', 'construction_site').filter(is_archived=False)
+    if site_obj is not None or site_filter not in ('all', 'All', 'ALL', ''):
+        vio_qs = vio_qs.filter(site_filter_q(site_obj, site_filter))
 
     total_violations = vio_qs.count()
     pending_violations = vio_qs.filter(status='Pending').count()
+    critical_violations = vio_qs.filter(severity='Critical').count()
 
     ai_status = processor.get_system_status()
-
-    if total_workers > 0:
-        avg_score = Worker.objects.aggregate(avg=Avg('safety_score'))['avg']
-        site_safety_score = round(avg_score, 1) if avg_score is not None else 100.0
-    else:
-        site_safety_score = 100.0
-
-    if pending_violations > 0:
-        site_safety_score = max(50.0, round(site_safety_score - (pending_violations * 2.5), 1))
+    compliance_info = compute_site_compliance_score(site_obj)
+    site_safety_score = compliance_info['compliance_percentage']
 
     # Real database category counts
     type_counts = dict(
@@ -1843,18 +2265,48 @@ def dashboard_stats(request):
         .order_by('-violation_count')[:5]
     )
 
+    # Site-wise compliance summary cards for Dashboard overview
+    site_compliance_overview = []
+    for s in ConstructionSite.objects.filter(status='Active').order_by('site_name')[:10]:
+        s_vios = Violation.objects.filter(is_archived=False).filter(site_filter_q(s))
+        s_comp = compute_site_compliance_score(s)
+        site_compliance_overview.append({
+            'id': s.pk,
+            'site_id': s.site_id,
+            'site_code': s.site_code,
+            'site_name': s.site_name,
+            'assigned_workers': WorkerSiteAssignment.objects.filter(construction_site=s, status='Active').count(),
+            'open_violations': s_vios.filter(status='Pending').count(),
+            'total_violations': s_vios.count(),
+            'critical_violations': s_vios.filter(severity='Critical').count(),
+            'compliance_score': s_comp['compliance_percentage'],
+        })
+
     recent_alerts = ViolationSerializer(vio_qs[:8], many=True).data
+    recent_attendance = AttendanceSerializer(
+        attendances_today.select_related('worker', 'construction_site').order_by('-entry_time')[:6],
+        many=True,
+    ).data
 
     payload = {
+        'total_sites': total_sites,
+        'active_sites': active_sites,
+        'total_cameras': total_cameras,
+        'active_monitoring_sessions': active_monitoring_sessions,
         'total_workers': total_workers,
         'active_workers': active_workers,
         'enrolled_workers': enrolled_workers,
         'workers_on_site': workers_on_site,
+        'today_attendance': today_attendance_total,
         'active_shifts': active_shifts,
         'completed_shifts': completed_shifts,
         'total_violations': total_violations,
         'pending_violations': pending_violations,
+        'open_violations': pending_violations,
+        'critical_violations': critical_violations,
         'average_safety_score': site_safety_score,
+        'overall_compliance_score': site_safety_score,
+        'compliance_observations': compliance_info,
         'ai_system_status': ai_status,
         'charts': {
             'compliance_pie': compliance_pie,
@@ -1870,6 +2322,7 @@ def dashboard_stats(request):
                 'data': [r['count'] for r in zone_rows],
             },
         },
+        'site_compliance_overview': site_compliance_overview,
         'repeat_offenders': [
             {
                 'worker_id': r['worker__worker_id'],
@@ -1879,6 +2332,7 @@ def dashboard_stats(request):
             for r in repeat_offenders
         ],
         'recent_alerts': recent_alerts,
+        'recent_attendance': recent_attendance,
     }
     cache.set(cache_key, payload, timeout=10)
     return Response(payload)
@@ -1886,8 +2340,9 @@ def dashboard_stats(request):
 
 # --- REPORTS GENERATION & EXPORT VIEWS ---
 
-def _write_pdf_report(filepath, title, headers, records):
+def _write_pdf_report(filepath, title, headers, records, metadata_lines=None):
     """Uses ReportLab when installed, with a valid minimal PDF fallback otherwise."""
+    meta_text = " | ".join(metadata_lines or [])
     try:
         from reportlab.lib import colors
         from reportlab.lib.pagesizes import landscape, letter
@@ -1899,15 +2354,17 @@ def _write_pdf_report(filepath, title, headers, records):
         elements = [
             Paragraph(f"SafeVision Compliance Report: {title}", styles['Title']),
             Paragraph(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Records: {len(records)}", styles['Normal']),
-            Spacer(1, 12),
         ]
+        if meta_text:
+            elements.append(Paragraph(meta_text, styles['Normal']))
+        elements.append(Spacer(1, 12))
         table_data = [headers] + [[str(c) for c in row] for row in records]
         t = Table(table_data, repeatRows=1)
         t.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0f172a')),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
             ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 0), (-1, -1), 8),
+            ('FONTSIZE', (0, 0), (-1, -1), 7.5),
             ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
             ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f1f5f9')]),
         ]))
@@ -1917,6 +2374,7 @@ def _write_pdf_report(filepath, title, headers, records):
         lines = [
             f"SafeVision Compliance Report: {title}",
             f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Total Audit Records: {len(records)}",
+            *(metadata_lines or []),
             " | ".join(headers),
             "-" * 90,
         ] + [" | ".join(str(val) for val in row) for row in records]
@@ -1940,7 +2398,12 @@ def _write_pdf_report(filepath, title, headers, records):
 @permission_classes([permissions.IsAdminUser])
 def generate_report(request):
     if request.method == 'GET':
-        reports = SystemReport.objects.all().order_by('-generated_at')
+        reports = SystemReport.objects.select_related('construction_site').all().order_by('-generated_at')
+        site_param = request.query_params.get('site_id')
+        if site_param and site_param not in ('all', 'All', 'ALL'):
+            s_obj = resolve_site_from_param(site_param)
+            if s_obj:
+                reports = reports.filter(construction_site=s_obj)
         return _paginate_if_requested(request, reports, SystemReportSerializer)
 
     valid_types = {k for k, _ in SystemReport.REPORT_TYPES}
@@ -1952,17 +2415,90 @@ def generate_report(request):
     if file_format not in ('csv', 'xlsx', 'pdf'):
         file_format = 'csv'
 
+    site_param = request.data.get('site_id') or request.data.get('construction_site')
+    site_obj = resolve_site_from_param(site_param)
+    worker_param = (request.data.get('worker_id') or '').strip()
+    violation_type_filter = (request.data.get('violation_type') or '').strip()
+    severity_filter = (request.data.get('severity') or '').strip()
+
+    today = timezone.localdate()
+    date_from = None
+    date_to = None
+    for attr_name, raw_val in (('date_from', request.data.get('date_from')), ('date_to', request.data.get('date_to'))):
+        if raw_val:
+            try:
+                parsed_d = datetime.strptime(str(raw_val)[:10], '%Y-%m-%d').date()
+                if attr_name == 'date_from':
+                    date_from = parsed_d
+                else:
+                    date_to = parsed_d
+            except ValueError:
+                return Response({'error': f'Invalid {attr_name} format (expected YYYY-MM-DD).'}, status=400)
+
+    if report_type == 'daily_safety' and not date_from and not date_to:
+        date_from = today
+        date_to = today
+    elif report_type == 'weekly_summary' and not date_from:
+        date_from = today - timedelta(days=6)
+        date_to = date_to or today
+    elif report_type == 'monthly_compliance' and not date_from:
+        date_from = today - timedelta(days=29)
+        date_to = date_to or today
+
+    site_label = site_obj.site_name if site_obj else 'All Construction Sites'
+    date_range_str = f"{date_from or 'Start'} to {date_to or 'Present'}"
+    title = sanitize_text(
+        request.data.get('title') or f"{dict(SystemReport.REPORT_TYPES).get(report_type, report_type)} - {site_label}",
+        max_len=190,
+    )
+
     filename = f"report_{report_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.{file_format}"
     filepath = os.path.join(settings.MEDIA_ROOT, 'reports', filename)
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
 
+    # Compute exact site/date-filtered violation & worker metadata
+    vio_meta_qs = Violation.objects.select_related('worker', 'camera', 'construction_site').filter(is_archived=False)
+    att_qs = Attendance.objects.select_related('worker', 'construction_site', 'entry_camera', 'exit_camera').all()
+    if site_obj is not None:
+        vio_meta_qs = vio_meta_qs.filter(site_filter_q(site_obj))
+        att_qs = att_qs.filter(attendance_site_filter_q(site_obj))
+        worker_qs = Worker.objects.filter(
+            site_assignments__construction_site=site_obj, site_assignments__status='Active'
+        ).distinct()
+    else:
+        worker_qs = Worker.objects.all()
+
+    if worker_param and worker_param != 'All':
+        vio_meta_qs = vio_meta_qs.filter(Q(worker__worker_id=worker_param) | Q(worker_id_snapshot=worker_param))
+        att_qs = att_qs.filter(worker__worker_id=worker_param)
+        worker_qs = worker_qs.filter(worker_id=worker_param)
+    if violation_type_filter and violation_type_filter != 'All':
+        vio_meta_qs = vio_meta_qs.filter(violation_type=violation_type_filter)
+    if severity_filter and severity_filter != 'All':
+        vio_meta_qs = vio_meta_qs.filter(severity=severity_filter)
+    if report_type == 'critical_violations':
+        vio_meta_qs = vio_meta_qs.filter(severity='Critical')
+    if date_from:
+        vio_meta_qs = vio_meta_qs.filter(timestamp__date__gte=date_from)
+        att_qs = att_qs.filter(date__gte=date_from)
+    if date_to:
+        vio_meta_qs = vio_meta_qs.filter(timestamp__date__lte=date_to)
+        att_qs = att_qs.filter(date__lte=date_to)
+
+    comp_info = compute_site_compliance_score(site_obj, date_from=date_from, date_to=date_to)
+    cat_dist = dict(vio_meta_qs.values('violation_type').annotate(c=Count('id')).values_list('violation_type', 'c'))
+    sev_dist = dict(vio_meta_qs.values('severity').annotate(c=Count('id')).values_list('severity', 'c'))
+    total_workers_count = worker_qs.count()
+    total_violations_count = vio_meta_qs.count()
+
     if report_type == 'daily_attendance':
-        headers = ['Worker ID', 'Employee No', 'Name', 'Date', 'Entry Time', 'Exit Time', 'Mode', 'Marked By', 'Entry Cam', 'Exit Cam', 'Total Hours', 'Status']
+        headers = ['Worker ID', 'Employee No', 'Name', 'Site', 'Date', 'Entry Time', 'Exit Time', 'Mode', 'Marked By', 'Entry Cam', 'Exit Cam', 'Total Hours', 'Status']
         records = [
             [
                 att.worker.worker_id,
                 att.employee_number_snapshot or att.worker.employee_number or att.worker.worker_id,
                 att.worker_name_snapshot or att.worker.full_name,
+                att.site_name_snapshot or '-',
                 str(att.date),
                 att.entry_time.strftime('%H:%M:%S') if att.entry_time else 'N/A',
                 att.exit_time.strftime('%H:%M:%S') if att.exit_time else 'N/A',
@@ -1973,7 +2509,7 @@ def generate_report(request):
                 att.total_hours,
                 att.status,
             ]
-            for att in Attendance.objects.select_related('worker').all()
+            for att in att_qs
         ]
     elif report_type == 'worker_activity':
         headers = ['Worker ID', 'Employee No', 'Name', 'Role', 'Department', 'Face Enrolled', 'Safety Score', 'Status']
@@ -1983,12 +2519,29 @@ def generate_report(request):
                 w.role, w.department, 'Yes' if w.face_enrolled else 'No',
                 w.safety_score, 'Active' if w.is_active else 'Inactive',
             ]
-            for w in Worker.objects.all()
+            for w in worker_qs
         ]
+    elif report_type == 'all_sites_summary':
+        headers = ['Site ID', 'Site Code', 'Site Name', 'Company', 'Status', 'Assigned Workers', 'Cameras', 'Total Violations', 'Open Violations', 'Critical Violations', 'Compliance Score (%)']
+        records = []
+        for s in ConstructionSite.objects.all().order_by('site_name'):
+            s_v = Violation.objects.filter(is_archived=False).filter(site_filter_q(s))
+            if date_from:
+                s_v = s_v.filter(timestamp__date__gte=date_from)
+            if date_to:
+                s_v = s_v.filter(timestamp__date__lte=date_to)
+            s_comp = compute_site_compliance_score(s, date_from=date_from, date_to=date_to)
+            records.append([
+                s.site_id, s.site_code, s.site_name, s.construction_company or '-', s.status,
+                WorkerSiteAssignment.objects.filter(construction_site=s, status='Active').count(),
+                Camera.objects.filter(construction_site=s).count(),
+                s_v.count(), s_v.filter(status='Pending').count(), s_v.filter(severity='Critical').count(),
+                s_comp['compliance_percentage'],
+            ])
     else:
         headers = [
             'Violation ID', 'Worker ID', 'Worker Name', 'Employee No', 'Violation Category',
-            'Description', 'Site', 'Building', 'Floor', 'Zone', 'Camera', 'Tracking ID',
+            'Severity', 'Description', 'Site', 'Building', 'Floor', 'Zone', 'Camera', 'Tracking ID',
             'Confidence', 'Date', 'Time', 'Evidence Ref', 'Review Status'
         ]
         records = [
@@ -1998,8 +2551,9 @@ def generate_report(request):
                 vio.worker.full_name if vio.worker else (vio.worker_name_snapshot or 'UNIDENTIFIED'),
                 vio.employee_number_snapshot or '-',
                 vio.violation_type,
+                vio.severity,
                 vio.violation_description or '-',
-                vio.site_id or '-',
+                vio.site_name_snapshot or vio.site_id or '-',
                 vio.building or '-',
                 vio.floor or '-',
                 vio.zone or '-',
@@ -2011,27 +2565,69 @@ def generate_report(request):
                 vio.evidence_image_path or (vio.snapshot.url if vio.snapshot else '-'),
                 vio.review_status,
             ]
-            for vio in Violation.objects.select_related('worker', 'camera').all()
+            for vio in vio_meta_qs
         ]
+
+    metadata_payload = {
+        'report_title': title,
+        'construction_site': site_label,
+        'date_range': date_range_str,
+        'total_workers': total_workers_count,
+        'total_violations': total_violations_count,
+        'violation_categories': cat_dist,
+        'severity_distribution': sev_dist,
+        'compliance_score': comp_info['compliance_percentage'],
+        'generated_at': timezone.now().isoformat(),
+    }
+    metadata_lines = [
+        f"Title: {title} | Site: {site_label} | Range: {date_range_str}",
+        f"Workers: {total_workers_count} | Violations: {total_violations_count} | Compliance Score: {comp_info['compliance_percentage']}%",
+        f"Categories: {cat_dist or 'None'} | Severities: {sev_dist or 'None'}",
+    ]
 
     record_count = len(records)
     if file_format == 'csv':
         with open(filepath, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
+            writer.writerow(['# Report Title', title, 'Site', site_label, 'Date Range', date_range_str, 'Compliance Score', f"{comp_info['compliance_percentage']}%"])
+            writer.writerow(['# Total Workers', total_workers_count, 'Total Violations', total_violations_count, 'Categories', str(cat_dist), 'Severities', str(sev_dist)])
             writer.writerow(headers)
             writer.writerows(records)
     elif file_format == 'xlsx':
         import pandas as pd
-        df = pd.DataFrame(records, columns=headers)
-        df.to_excel(filepath, index=False, engine='openpyxl')
+        with pd.ExcelWriter(filepath, engine='openpyxl') as writer_xl:
+            summary_df = pd.DataFrame([
+                ['Report Title', title],
+                ['Construction Site', site_label],
+                ['Date Range', date_range_str],
+                ['Total Workers', total_workers_count],
+                ['Total Violations', total_violations_count],
+                ['Compliance Score (%)', comp_info['compliance_percentage']],
+                ['Violation Categories', str(cat_dist)],
+                ['Severity Distribution', str(sev_dist)],
+                ['Report Generation Date', datetime.now().strftime('%Y-%m-%d %H:%M:%S')],
+            ], columns=['Metric', 'Value'])
+            summary_df.to_excel(writer_xl, sheet_name='Summary', index=False)
+            pd.DataFrame(records, columns=headers).to_excel(writer_xl, sheet_name='Records', index=False)
     else:
-        _write_pdf_report(filepath, report_type.replace('_', ' ').title(), headers, records)
+        _write_pdf_report(filepath, title, headers, records, metadata_lines=metadata_lines)
 
     report_obj = SystemReport.objects.create(
+        title=title,
         report_type=report_type,
         file_format=file_format,
+        construction_site=site_obj,
+        site_name_snapshot=site_label,
+        date_from=date_from,
+        date_to=date_to,
+        report_metadata=metadata_payload,
         file_path=f"{settings.MEDIA_URL}reports/{filename}",
         record_count=record_count,
+    )
+    record_audit_log(
+        request.user, 'REPORT_GENERATED', 'SystemReport', str(report_obj.pk),
+        f"Generated {file_format.upper()} report '{title}' ({record_count} records)",
+        details={'site': site_label, 'format': file_format, 'report_type': report_type},
     )
 
     return Response({

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Video, Grid, Camera, Wifi, MapPin, Plus, X } from 'lucide-react';
+import { Video, Grid, Camera, Wifi, MapPin, Plus, X, Building2, Lock } from 'lucide-react';
 import LiveVideoPlayer from '../components/Monitoring/LiveVideoPlayer';
 import api from '../services/api';
 
@@ -13,13 +13,19 @@ export default function LiveMonitoringPage() {
     'helmet_violation.mp4',
     'fire_alert.mp4',
   ]);
+  const [sites, setSites] = useState([]);
+  const [selectedSiteId, setSelectedSiteId] = useState('');
+  const [selectedZone, setSelectedZone] = useState('');
   const [cameras, setCameras] = useState([]);
   const [selectedCameraId, setSelectedCameraId] = useState('');
+  const [sessionLocked, setSessionLocked] = useState(false);
   const [showCamModal, setShowCamModal] = useState(false);
   const [camForm, setCamForm] = useState({
     camera_id: '',
     camera_name: '',
-    site_id: 'Construction Site A',
+    construction_site: '',
+    site_id: '',
+    camera_type: 'Laptop Webcam',
     building: 'Main Building',
     floor: 'Ground Floor',
     zone: 'Zone 2',
@@ -30,7 +36,7 @@ export default function LiveMonitoringPage() {
 
   useEffect(() => {
     fetchMediaList();
-    fetchCameras();
+    fetchSitesAndCameras();
   }, []);
 
   const fetchMediaList = async () => {
@@ -44,44 +50,96 @@ export default function LiveMonitoringPage() {
     }
   };
 
-  const fetchCameras = async () => {
+  const fetchSitesAndCameras = async () => {
     try {
-      const res = await api.get('/cameras/');
-      const list = Array.isArray(res.data) ? res.data : (res.data?.results || []);
-      setCameras(list);
-      if (list.length > 0 && !selectedCameraId) {
-        const ppeCam = list.find((c) => c.purpose === 'ppe_monitoring') || list[0];
+      const [sRes, cRes] = await Promise.all([
+        api.get('/sites/'),
+        api.get('/cameras/'),
+      ]);
+      const siteList = Array.isArray(sRes.data) ? sRes.data : (sRes.data?.results || []);
+      const camList = Array.isArray(cRes.data) ? cRes.data : (cRes.data?.results || []);
+      setSites(siteList);
+      setCameras(camList);
+
+      const activeSites = siteList.filter((s) => s.status !== 'Inactive');
+      const initialSite = activeSites[0] || siteList[0] || null;
+      if (camList.length > 0 && !selectedCameraId) {
+        const ppeCam = camList.find((c) => c.purpose === 'ppe_monitoring') || camList[0];
         setSelectedCameraId(ppeCam.camera_id);
+        setSelectedSiteId(ppeCam.site_id || initialSite?.site_id || '');
+        setSelectedZone(ppeCam.zone || 'General Zone');
+      } else if (initialSite && !selectedSiteId) {
+        setSelectedSiteId(initialSite.site_id);
+        setSelectedZone('General Zone');
+      }
+
+      if (initialSite) {
+        setCamForm((prev) => ({
+          ...prev,
+          construction_site: prev.construction_site || String(initialSite.id),
+          site_id: prev.site_id || initialSite.site_id,
+        }));
       }
     } catch (e) {
-      console.error('Cameras fetch error:', e);
+      console.error('Sites/Cameras fetch error:', e);
+    }
+  };
+
+  const handleCameraChange = (camId) => {
+    if (sessionLocked) return;
+    setSelectedCameraId(camId);
+    const cam = cameras.find((c) => c.camera_id === camId);
+    if (cam) {
+      if (cam.site_id) setSelectedSiteId(cam.site_id);
+      if (cam.zone) setSelectedZone(cam.zone);
+    }
+  };
+
+  const handleSiteChange = (siteId) => {
+    if (sessionLocked) return;
+    setSelectedSiteId(siteId);
+    if (selectedCameraId) {
+      const cam = cameras.find((c) => c.camera_id === selectedCameraId);
+      if (cam && cam.site_id && cam.site_id !== siteId) {
+        const siteCam = cameras.find((c) => c.site_id === siteId && c.purpose === 'ppe_monitoring')
+          || cameras.find((c) => c.site_id === siteId);
+        setSelectedCameraId(siteCam ? siteCam.camera_id : '');
+        setSelectedZone(siteCam?.zone || 'General Zone');
+      }
     }
   };
 
   const handleCreateCamera = async (e) => {
     e.preventDefault();
     try {
-      const res = await api.post('/cameras/', camForm);
+      const siteMatch = sites.find((s) => String(s.id) === String(camForm.construction_site));
+      const payload = {
+        ...camForm,
+        construction_site: camForm.construction_site ? Number(camForm.construction_site) : undefined,
+        site_id: siteMatch?.site_id || camForm.site_id,
+      };
+      const res = await api.post('/cameras/', payload);
       setShowCamModal(false);
-      setCamForm({
+      setCamForm((prev) => ({
+        ...prev,
         camera_id: '',
         camera_name: '',
-        site_id: 'Construction Site A',
         building: 'Main Building',
         floor: 'Ground Floor',
         zone: 'Zone 2',
         monitoring_area: 'General Site Perimeter',
-        purpose: 'ppe_monitoring',
-        status: 'Active',
-      });
-      await fetchCameras();
+      }));
+      await fetchSitesAndCameras();
       setSelectedCameraId(res.data.camera_id);
+      if (res.data.site_id) setSelectedSiteId(res.data.site_id);
+      if (res.data.zone) setSelectedZone(res.data.zone);
     } catch (err) {
       alert(err.response?.data ? JSON.stringify(err.response.data) : 'Failed to register camera.');
     }
   };
 
   const activeCameraObj = cameras.find((c) => c.camera_id === selectedCameraId) || null;
+  const activeSiteObj = sites.find((s) => s.site_id === selectedSiteId) || null;
 
   return (
     <div className="page-wrapper" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
@@ -98,32 +156,78 @@ export default function LiveMonitoringPage() {
         </button>
       </div>
 
-      {/* Camera Location Bar */}
-      <div className="glass-panel" style={{ padding: '1rem 1.25rem', borderRadius: '16px', display: 'flex', flexWrap: 'wrap', gap: '1rem', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, minWidth: '240px' }}>
-          <MapPin size={18} color="var(--amber-primary)" />
-          <select
-            value={selectedCameraId}
-            onChange={(e) => setSelectedCameraId(e.target.value)}
-            className="input-field"
-            style={{ maxWidth: '420px', fontSize: '0.86rem' }}
-          >
-            <option value="">No Camera Metadata Tag</option>
-            {cameras.map((cam) => (
-              <option key={cam.camera_id} value={cam.camera_id}>
-                {cam.camera_id} — {cam.camera_name} ({cam.site_id} / {cam.zone})
-              </option>
-            ))}
-          </select>
+      {/* Site, Camera & Zone Location Bar (locked during active session) */}
+      <div className="glass-panel" style={{ padding: '1rem 1.25rem', borderRadius: '16px', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.85rem', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 230px' }}>
+            <Building2 size={18} color="var(--cyan-primary)" />
+            <select
+              aria-label="Monitoring Construction Site"
+              value={selectedSiteId}
+              disabled={sessionLocked}
+              onChange={(e) => handleSiteChange(e.target.value)}
+              className="input-field"
+              style={{ fontSize: '0.86rem', opacity: sessionLocked ? 0.65 : 1 }}
+            >
+              <option value="">-- Select Construction Site --</option>
+              {sites.filter((s) => s.status !== 'Inactive').map((s) => (
+                <option key={s.id} value={s.site_id}>
+                  {s.site_name} ({s.site_id})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 260px' }}>
+            <MapPin size={18} color="var(--amber-primary)" />
+            <select
+              aria-label="Monitoring Camera Profile"
+              value={selectedCameraId}
+              disabled={sessionLocked}
+              onChange={(e) => handleCameraChange(e.target.value)}
+              className="input-field"
+              style={{ fontSize: '0.86rem', opacity: sessionLocked ? 0.65 : 1 }}
+            >
+              <option value="">Direct Source (No Camera Tag)</option>
+              {cameras.map((cam) => (
+                <option key={cam.camera_id} value={cam.camera_id}>
+                  {cam.camera_id} — {cam.camera_name} ({cam.camera_type || 'Laptop Webcam'} • {cam.site_id} / {cam.zone})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div style={{ flex: '0 1 180px' }}>
+            <input
+              type="text"
+              aria-label="Monitoring Zone"
+              placeholder="Monitoring Zone"
+              value={selectedZone}
+              disabled={sessionLocked}
+              onChange={(e) => setSelectedZone(e.target.value)}
+              className="input-field"
+              style={{ fontSize: '0.84rem', opacity: sessionLocked ? 0.65 : 1 }}
+            />
+          </div>
         </div>
 
-        {activeCameraObj && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', fontSize: '0.78rem' }}>
-            <span className="badge badge-cyan">{activeCameraObj.site_id}</span>
-            <span className="badge badge-amber">{activeCameraObj.building} • {activeCameraObj.floor} • {activeCameraObj.zone}</span>
-            <span className={`badge ${activeCameraObj.status === 'Active' ? 'badge-emerald' : 'badge-rose'}`}>{activeCameraObj.purpose}</span>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.78rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            {activeSiteObj && <span className="badge badge-cyan">Site: {activeSiteObj.site_name} ({activeSiteObj.site_id})</span>}
+            {activeCameraObj && (
+              <span className="badge badge-amber">
+                {activeCameraObj.camera_type || 'Laptop Webcam'} • {activeCameraObj.building} • {selectedZone || activeCameraObj.zone}
+              </span>
+            )}
+            {!activeCameraObj && selectedZone && <span className="badge badge-amber">Zone: {selectedZone}</span>}
           </div>
-        )}
+
+          {sessionLocked && (
+            <span className="badge badge-amber" style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+              <Lock size={12} /> Session Active — Stop current monitoring session to switch site, camera, or source
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="sv-grid-monitor">
@@ -133,6 +237,9 @@ export default function LiveMonitoringPage() {
           customStreamUrl={activeStreamType === 'wireless' ? customStreamUrl : ''}
           selectedCameraId={selectedCameraId}
           cameraMetadata={activeCameraObj}
+          selectedSiteObj={activeSiteObj}
+          selectedZone={selectedZone}
+          onMonitoringStateChange={setSessionLocked}
         />
 
         <div className="glass-panel" style={{ padding: '1.25rem', borderRadius: '20px', display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
@@ -148,9 +255,10 @@ export default function LiveMonitoringPage() {
             ].map(([key, label]) => (
               <button
                 key={key}
-                onClick={() => setActiveStreamType(key)}
+                disabled={sessionLocked}
+                onClick={() => !sessionLocked && setActiveStreamType(key)}
                 className={activeStreamType === key ? 'btn-primary' : 'btn-secondary'}
-                style={{ flex: 1, padding: '6px', minHeight: '36px', fontSize: '0.76rem' }}
+                style={{ flex: 1, padding: '6px', minHeight: '36px', fontSize: '0.76rem', opacity: sessionLocked ? 0.6 : 1 }}
               >
                 {label}
               </button>
@@ -164,12 +272,13 @@ export default function LiveMonitoringPage() {
                 return (
                   <div
                     key={vName}
-                    onClick={() => setSelectedVideo(vName)}
+                    onClick={() => !sessionLocked && setSelectedVideo(vName)}
                     className="glass-card-interactive"
                     style={{
                       padding: '10px 12px',
                       borderRadius: '12px',
-                      cursor: 'pointer',
+                      cursor: sessionLocked ? 'not-allowed' : 'pointer',
+                      opacity: sessionLocked && !isSelected ? 0.55 : 1,
                       background: isSelected ? 'rgba(6, 182, 212, 0.15)' : 'rgba(255, 255, 255, 0.02)',
                       border: isSelected ? '1px solid var(--cyan-primary)' : '1px solid var(--border-dark)',
                       display: 'flex',
@@ -210,11 +319,13 @@ export default function LiveMonitoringPage() {
                 type="text"
                 placeholder="http://192.168.1.100:8080/video"
                 value={customStreamUrl}
+                disabled={sessionLocked}
                 onChange={(e) => setCustomStreamUrl(e.target.value)}
                 className="input-field"
                 style={{ fontSize: '0.84rem' }}
               />
               <button
+                disabled={sessionLocked}
                 onClick={() => { if (!customStreamUrl) setCustomStreamUrl('http://192.168.1.100:8080/video'); }}
                 className="btn-secondary"
                 style={{ padding: '8px', fontSize: '0.8rem' }}
@@ -233,7 +344,7 @@ export default function LiveMonitoringPage() {
             <button onClick={() => setShowCamModal(false)} style={{ position: 'absolute', right: '1.25rem', top: '1.25rem', background: 'none', border: 'none', color: 'var(--text-dark-muted)', cursor: 'pointer' }}>
               <X size={20} />
             </button>
-            <h2 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '1rem' }}>Register Monitoring Camera & Location</h2>
+            <h2 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '1rem' }}>Register Monitoring Source & Location</h2>
             <form onSubmit={handleCreateCamera} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
               <div className="sv-grid-2">
                 <div>
@@ -241,44 +352,71 @@ export default function LiveMonitoringPage() {
                   <input type="text" value={camForm.camera_id} onChange={(e) => setCamForm({ ...camForm, camera_id: e.target.value })} className="input-field" required />
                 </div>
                 <div>
-                  <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Camera Name</label>
+                  <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Camera / Source Name</label>
                   <input type="text" value={camForm.camera_name} onChange={(e) => setCamForm({ ...camForm, camera_name: e.target.value })} className="input-field" required />
                 </div>
               </div>
               <div className="sv-grid-2">
                 <div>
                   <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Construction Site</label>
-                  <input type="text" value={camForm.site_id} onChange={(e) => setCamForm({ ...camForm, site_id: e.target.value })} className="input-field" required />
+                  <select
+                    value={camForm.construction_site}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const found = sites.find((s) => String(s.id) === String(val));
+                      setCamForm({
+                        ...camForm,
+                        construction_site: val,
+                        site_id: found ? found.site_id : camForm.site_id,
+                      });
+                    }}
+                    className="input-field"
+                    required
+                  >
+                    <option value="">-- Select Site --</option>
+                    {sites.map((s) => (
+                      <option key={s.id} value={s.id}>{s.site_name} ({s.site_id})</option>
+                    ))}
+                  </select>
                 </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Source Type</label>
+                  <select value={camForm.camera_type} onChange={(e) => setCamForm({ ...camForm, camera_type: e.target.value })} className="input-field">
+                    <option value="Laptop Webcam">Laptop Webcam</option>
+                    <option value="Uploaded Video">Uploaded Video</option>
+                    <option value="Uploaded Image">Uploaded Image</option>
+                    <option value="IP Stream">IP Stream</option>
+                  </select>
+                </div>
+              </div>
+              <div className="sv-grid-2">
                 <div>
                   <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Building</label>
                   <input type="text" value={camForm.building} onChange={(e) => setCamForm({ ...camForm, building: e.target.value })} className="input-field" required />
                 </div>
-              </div>
-              <div className="sv-grid-2">
                 <div>
                   <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Floor</label>
                   <input type="text" value={camForm.floor} onChange={(e) => setCamForm({ ...camForm, floor: e.target.value })} className="input-field" required />
                 </div>
+              </div>
+              <div className="sv-grid-2">
                 <div>
                   <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Zone</label>
                   <input type="text" value={camForm.zone} onChange={(e) => setCamForm({ ...camForm, zone: e.target.value })} className="input-field" required />
                 </div>
-              </div>
-              <div className="sv-grid-2">
                 <div>
                   <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Monitoring Area</label>
                   <input type="text" value={camForm.monitoring_area} onChange={(e) => setCamForm({ ...camForm, monitoring_area: e.target.value })} className="input-field" />
                 </div>
-                <div>
-                  <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Purpose</label>
-                  <select value={camForm.purpose} onChange={(e) => setCamForm({ ...camForm, purpose: e.target.value })} className="input-field">
-                    <option value="ppe_monitoring">PPE & Safety Monitoring</option>
-                    <option value="entry">Entry Gate Attendance</option>
-                    <option value="exit">Exit Gate Attendance</option>
-                    <option value="both">Entry / Exit Kiosk</option>
-                  </select>
-                </div>
+              </div>
+              <div>
+                <label style={{ fontSize: '0.78rem', color: 'var(--text-dark-secondary)' }}>Purpose</label>
+                <select value={camForm.purpose} onChange={(e) => setCamForm({ ...camForm, purpose: e.target.value })} className="input-field">
+                  <option value="ppe_monitoring">PPE & Safety Monitoring</option>
+                  <option value="entry">Entry Gate Attendance</option>
+                  <option value="exit">Exit Gate Attendance</option>
+                  <option value="both">Entry / Exit Kiosk</option>
+                </select>
               </div>
               <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.5rem' }}>
                 <button type="button" onClick={() => setShowCamModal(false)} className="btn-secondary" style={{ flex: 1 }}>Cancel</button>

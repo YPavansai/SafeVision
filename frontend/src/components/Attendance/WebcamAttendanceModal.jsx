@@ -25,13 +25,21 @@ const NON_FINAL_STATUSES = new Set([
   'FrameError',
 ]);
 
-export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry', onSuccess }) {
+export default function WebcamAttendanceModal({
+  isOpen,
+  onClose,
+  type = 'entry',
+  onSuccess,
+  sites = [],
+  defaultSiteId = '',
+}) {
   const [cameraStatus, setCameraStatus] = useState('initializing'); // initializing | ready | CAMERA_PERMISSION_DENIED | CAMERA_UNAVAILABLE
   const [cameraErrorMsg, setCameraErrorMsg] = useState('');
   const [videoDevices, setVideoDevices] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const [camerasList, setCamerasList] = useState([]);
   const [selectedCameraId, setSelectedCameraId] = useState('');
+  const [selectedSiteId, setSelectedSiteId] = useState(defaultSiteId || '');
   const [autoScan, setAutoScan] = useState(true);
   const [result, setResult] = useState(null);
   const [errorState, setErrorState] = useState(null); // { code, message }
@@ -48,13 +56,14 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
       completedSessionRef.current = false;
       setResult(null);
       setErrorState(null);
+      if (defaultSiteId) setSelectedSiteId(defaultSiteId);
       fetchGateCameras();
       initDevicesAndCamera();
     } else {
       stopCamera();
     }
     return () => stopCamera();
-  }, [isOpen, type]);
+  }, [isOpen, type, defaultSiteId]);
 
   // Restart stream if user picks another webcam device
   useEffect(() => {
@@ -71,7 +80,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
       captureAndMark(true);
     }, 1800);
     return () => clearInterval(timer);
-  }, [isOpen, autoScan, cameraStatus, selectedCameraId, type]);
+  }, [isOpen, autoScan, cameraStatus, selectedCameraId, selectedSiteId, type]);
 
   const fetchGateCameras = async () => {
     try {
@@ -79,7 +88,11 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
       const cList = Array.isArray(cRes.data) ? cRes.data : (cRes.data?.results || []);
       const eligible = cList.filter((c) => c.status === 'Active' && (c.purpose === type || c.purpose === 'both'));
       setCamerasList(eligible);
-      setSelectedCameraId(eligible.length > 0 ? eligible[0].camera_id : '');
+      const firstCam = eligible[0] || null;
+      setSelectedCameraId(firstCam ? firstCam.camera_id : '');
+      if (!selectedSiteId && firstCam?.site_id) {
+        setSelectedSiteId(firstCam.site_id);
+      }
     } catch {
       // Non-fatal
     }
@@ -231,6 +244,7 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
         photo_base64: base64Photo,
         type,
         camera_id: selectedCameraId || undefined,
+        site_id: selectedSiteId || undefined,
       });
 
       setResult(res.data);
@@ -291,13 +305,36 @@ export default function WebcamAttendanceModal({ isOpen, onClose, type = 'entry',
           </div>
         </div>
 
-        {/* Gate Camera & Webcam Hardware Selectors */}
+        {/* Construction Site, Gate Camera & Webcam Hardware Selectors */}
+        {sites.length > 0 && (
+          <div style={{ marginBottom: '0.6rem' }}>
+            <select
+              aria-label="Attendance Site Context"
+              value={selectedSiteId}
+              onChange={(e) => setSelectedSiteId(e.target.value)}
+              className="input-field"
+              style={{ minHeight: '36px', padding: '5px 8px', fontSize: '0.8rem' }}
+            >
+              <option value="">Auto-detect Site (from Gate Camera / Worker Assignment)</option>
+              {sites.filter((s) => s.status !== 'Inactive').map((s) => (
+                <option key={s.id} value={s.site_id}>
+                  Site: {s.site_name} ({s.site_id})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <div className="sv-grid-2" style={{ marginBottom: '0.85rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <MapPin size={15} color="var(--amber-primary)" />
             <select
               value={selectedCameraId}
-              onChange={(e) => setSelectedCameraId(e.target.value)}
+              onChange={(e) => {
+                const camId = e.target.value;
+                setSelectedCameraId(camId);
+                const cam = camerasList.find((c) => c.camera_id === camId);
+                if (cam?.site_id && !defaultSiteId) setSelectedSiteId(cam.site_id);
+              }}
               className="input-field"
               style={{ minHeight: '36px', padding: '5px 8px', fontSize: '0.8rem' }}
             >

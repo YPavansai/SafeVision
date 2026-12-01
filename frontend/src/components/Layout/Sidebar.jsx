@@ -3,6 +3,9 @@ import { NavLink } from 'react-router-dom';
 import {
   ShieldCheck,
   LayoutDashboard,
+  Building2,
+  BarChart3,
+  History,
   Users,
   UserCheck,
   Video,
@@ -21,13 +24,16 @@ export default function Sidebar({ isOpen = false, onClose }) {
 
   const navItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { path: '/sites', label: 'Construction Sites', icon: Building2 },
     { path: '/workers', label: 'Worker Registry', icon: Users },
     { path: '/attendance', label: 'Face Attendance', icon: UserCheck },
     { path: '/monitoring', label: 'Live CCTV Monitor', icon: Video },
     { path: '/image-analysis', label: 'Image Analysis AI', icon: Scan },
-    { path: '/alerts', label: 'Violations & Risk', icon: BellRing },
-    { path: '/media-library', label: 'Media Library', icon: Film },
+    { path: '/alerts', label: 'Violations & Evidence', icon: BellRing },
+    { path: '/analytics', label: 'Site Analytics', icon: BarChart3 },
     { path: '/reports', label: 'Compliance Reports', icon: FileSpreadsheet },
+    { path: '/media-library', label: 'Media Library', icon: Film },
+    { path: '/audit-logs', label: 'Admin Audit Log', icon: History },
     { path: '/diagnostics', label: 'Pipeline Health', icon: Activity },
   ];
 

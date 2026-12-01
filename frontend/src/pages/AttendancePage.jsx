@@ -11,7 +11,8 @@ import {
   UserCheck,
   AlertCircle,
   LogIn,
-  LogOut
+  LogOut,
+  Building2
 } from 'lucide-react';
 import api from '../services/api';
 import WebcamAttendanceModal from '../components/Attendance/WebcamAttendanceModal';
@@ -19,6 +20,8 @@ import WebcamAttendanceModal from '../components/Attendance/WebcamAttendanceModa
 export default function AttendancePage() {
   const [attendances, setAttendances] = useState([]);
   const [workers, setWorkers] = useState([]);
+  const [sites, setSites] = useState([]);
+  const [siteFilter, setSiteFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanType, setScanType] = useState('entry');
@@ -28,18 +31,33 @@ export default function AttendancePage() {
   // Manual Worker Selection & Attendance Recording State
   const [workerSearch, setWorkerSearch] = useState('');
   const [selectedWorkerDbId, setSelectedWorkerDbId] = useState('');
+  const [manualSiteId, setManualSiteId] = useState('');
   const [manualSubmitting, setManualSubmitting] = useState(false);
   const [manualFeedback, setManualFeedback] = useState(null);
 
   useEffect(() => {
-    fetchAttendance();
+    fetchSites();
     fetchWorkers();
-  }, [dateFilter]);
+  }, []);
+
+  useEffect(() => {
+    fetchAttendance();
+  }, [dateFilter, siteFilter]);
+
+  const fetchSites = async () => {
+    try {
+      const res = await api.get('/sites/');
+      setSites(Array.isArray(res.data) ? res.data : (res.data?.results || []));
+    } catch (e) {
+      console.error('Failed to fetch sites:', e);
+    }
+  };
 
   const fetchAttendance = async () => {
     try {
       const params = {};
       if (dateFilter) params.date = dateFilter;
+      if (siteFilter) params.site_id = siteFilter;
       const res = await api.get('/attendance/', { params });
       setAttendances(Array.isArray(res.data) ? res.data : (res.data?.results || []));
     } catch (e) {
@@ -73,10 +91,12 @@ export default function AttendancePage() {
     setManualSubmitting(true);
     setManualFeedback(null);
     try {
-      const res = await api.post('/attendance/manual/', {
+      const payload = {
         worker_pk: Number(selectedWorkerDbId),
         type: actionType,
-      });
+      };
+      if (manualSiteId) payload.site_id = manualSiteId;
+      const res = await api.post('/attendance/manual/', payload);
       setManualFeedback({ type: 'success', text: res.data.message });
       await fetchAttendance();
       // Trigger dashboard stats refresh cleanly if cached
@@ -197,18 +217,45 @@ export default function AttendancePage() {
             aria-label="Select Registered Worker"
             value={selectedWorkerDbId}
             onChange={(e) => {
-              setSelectedWorkerDbId(e.target.value);
+              const val = e.target.value;
+              setSelectedWorkerDbId(val);
               setManualFeedback(null);
+              const matched = workers.find((w) => String(w.id) === String(val));
+              if (matched?.current_site_assignment?.site_id) {
+                setManualSiteId(matched.current_site_assignment.site_id);
+              }
             }}
             className="input-field"
           >
             <option value="">-- Select Registered Worker ({searchedWorkers.length} matches) --</option>
             {searchedWorkers.map((w) => (
               <option key={w.id} value={String(w.id)}>
-                {w.worker_id} — {w.full_name} ({w.employee_number || w.worker_id} • {w.role} / {w.department})
+                {w.worker_id} — {w.full_name} ({w.current_site_assignment?.site_name || 'Unassigned'} • {w.role})
               </option>
             ))}
           </select>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: '240px', flex: '0 1 320px' }}>
+            <Building2 size={16} color="var(--cyan-primary)" />
+            <select
+              aria-label="Attendance Site"
+              value={manualSiteId}
+              onChange={(e) => setManualSiteId(e.target.value)}
+              className="input-field"
+            >
+              <option value="">-- Auto (Use Worker Assigned Site) --</option>
+              {sites.filter((s) => s.status !== 'Inactive').map((s) => (
+                <option key={s.id} value={s.site_id}>
+                  {s.site_name} ({s.site_id})
+                </option>
+              ))}
+            </select>
+          </div>
+          <span style={{ fontSize: '0.78rem', color: 'var(--text-dark-muted)' }}>
+            Leave on Auto to tag attendance with the worker&apos;s active construction site, or override explicitly.
+          </span>
         </div>
 
         {selectedWorkerObj && (
@@ -265,6 +312,22 @@ export default function AttendancePage() {
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <Building2 size={15} color="var(--cyan-primary)" />
+              <select
+                aria-label="Filter attendance by site"
+                value={siteFilter}
+                onChange={(e) => setSiteFilter(e.target.value)}
+                className="input-field"
+                style={{ width: '185px', padding: '6px 10px', minHeight: '36px', fontSize: '0.8rem' }}
+              >
+                <option value="">All Construction Sites</option>
+                {sites.map((s) => (
+                  <option key={s.id} value={s.site_id}>{s.site_name} ({s.site_id})</option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <Calendar size={15} color="var(--text-dark-muted)" />
               <input
                 type="date"
@@ -296,11 +359,12 @@ export default function AttendancePage() {
         {loading ? (
           <div style={{ padding: '3rem', textAlign: 'center' }}><Activity className="animate-spin" size={32} color="var(--cyan-primary)" /></div>
         ) : (
-          <table style={{ width: '100%', minWidth: '840px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
+          <table style={{ width: '100%', minWidth: '940px', borderCollapse: 'collapse', fontSize: '0.88rem' }}>
             <thead>
               <tr style={{ borderBottom: '1px solid var(--border-dark)', color: 'var(--text-dark-muted)', textAlign: 'left' }}>
                 <th style={{ padding: '12px' }}>Worker ID</th>
                 <th style={{ padding: '12px' }}>Worker Name</th>
+                <th style={{ padding: '12px' }}>Site</th>
                 <th style={{ padding: '12px' }}>Date</th>
                 <th style={{ padding: '12px' }}>Entry Time</th>
                 <th style={{ padding: '12px' }}>Exit Time</th>
@@ -312,7 +376,7 @@ export default function AttendancePage() {
             <tbody>
               {filteredLogs.length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
+                  <td colSpan={9} style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-dark-muted)' }}>
                     No attendance records match the current filter.
                   </td>
                 </tr>
@@ -325,6 +389,16 @@ export default function AttendancePage() {
                     </td>
                     <td style={{ padding: '12px', fontWeight: 600 }}>
                       {att.worker_detail?.full_name || att.worker_name_snapshot || 'Worker'}
+                    </td>
+                    <td style={{ padding: '12px', fontSize: '0.8rem' }}>
+                      {att.site_name_snapshot || att.site_id_snapshot ? (
+                        <div>
+                          <span className="badge badge-cyan">{att.site_name_snapshot || att.site_id_snapshot}</span>
+                          {att.site_id_snapshot && <div style={{ fontSize: '0.7rem', color: 'var(--text-dark-muted)', marginTop: '2px' }}>{att.site_id_snapshot}</div>}
+                        </div>
+                      ) : (
+                        <span style={{ color: 'var(--text-dark-muted)' }}>-</span>
+                      )}
                     </td>
                     <td style={{ padding: '12px', color: 'var(--text-dark-secondary)' }}>{att.date}</td>
                     <td style={{ padding: '12px', fontFamily: 'var(--font-mono)', color: 'var(--emerald-primary)', fontWeight: 600 }}>
@@ -362,6 +436,8 @@ export default function AttendancePage() {
         onClose={() => setScannerOpen(false)}
         type={scanType}
         onSuccess={fetchAttendance}
+        sites={sites}
+        defaultSiteId={siteFilter}
       />
     </div>
   );

@@ -9,6 +9,9 @@ import ErrorBoundary from './components/ErrorBoundary';
 
 const Login = lazy(() => import('./pages/Login'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
+const SitesPage = lazy(() => import('./pages/SitesPage'));
+const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage'));
+const AuditLogPage = lazy(() => import('./pages/AuditLogPage'));
 const WorkersPage = lazy(() => import('./pages/WorkersPage'));
 const AttendancePage = lazy(() => import('./pages/AttendancePage'));
 const LiveMonitoringPage = lazy(() => import('./pages/LiveMonitoringPage'));
@@ -64,6 +67,9 @@ export default function App() {
                 <Routes>
                   <Route path="/login" element={<Login />} />
                   <Route path="/dashboard" element={<ProtectedLayout><Dashboard /></ProtectedLayout>} />
+                  <Route path="/sites" element={<ProtectedLayout><SitesPage /></ProtectedLayout>} />
+                  <Route path="/analytics" element={<ProtectedLayout><AnalyticsPage /></ProtectedLayout>} />
+                  <Route path="/audit-logs" element={<ProtectedLayout><AuditLogPage /></ProtectedLayout>} />
                   <Route path="/workers" element={<ProtectedLayout><WorkersPage /></ProtectedLayout>} />
                   <Route path="/attendance" element={<ProtectedLayout><AttendancePage /></ProtectedLayout>} />
                   <Route path="/monitoring" element={<ProtectedLayout><LiveMonitoringPage /></ProtectedLayout>} />

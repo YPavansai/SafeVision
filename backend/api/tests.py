@@ -20,15 +20,20 @@ from api.cv.tracker import ByteTrackWorkerTracker
 from api.cv.yolo_detector import SafetyYOLOv8Detector
 from api.models import (
     AISystemConfig,
+    AdminAuditLog,
     AnalysisJob,
     Attendance,
     Camera,
+    ConstructionSite,
     MediaFile,
+    MonitoringSession,
     Notification,
+    PPESeverityRule,
     SystemReport,
     Violation,
     Worker,
     WorkerFace,
+    WorkerSiteAssignment,
 )
 
 
@@ -1450,3 +1455,298 @@ class FullCentralWorkerAndPPEMonitoringPipelineTestCase(TestCase):
         self.assertGreaterEqual(len(res_data['tracked_workers']), 1)
         self.assertEqual(res_data['tracked_workers'][0]['ppe']['helmet'], 'MISSING')
         self.assertEqual(res_data['tracked_workers'][0]['ppe']['vest'], 'MISSING')
+
+
+class MultiSiteComplianceEndToEndTestCase(TestCase):
+    """
+    Section 22 A-F Comprehensive End-to-End Verification:
+    Multi-site isolation, site-filtered CSV/XLSX/PDF export validation,
+    selective non-cascading violation archive/restore/permanent delete,
+    worker site transfer history preservation, observation-based compliance score,
+    configurable severity rules, analytics, audit logging, and authorization checks.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.client = Client()
+        self.admin = User.objects.create_superuser(username='pavan_ms', password='pavan_ms_pw', email='ms@safevision.local')
+        self.non_admin = User.objects.create_user(username='viewer_ms', password='viewer_pw', is_staff=False)
+        token = str(RefreshToken.for_user(self.admin).access_token)
+        self.auth = {'HTTP_AUTHORIZATION': f'Bearer {token}'}
+        viewer_tok = str(RefreshToken.for_user(self.non_admin).access_token)
+        self.viewer_auth = {'HTTP_AUTHORIZATION': f'Bearer {viewer_tok}'}
+
+    def test_multisite_isolation_sessions_and_report_contents(self):
+        # 1) Create XX Construction Site & YY Construction Site via API
+        s_xx = self.client.post('/api/sites/', {
+            'site_id': 'XX-SITE',
+            'site_name': 'XX Construction Site',
+            'location': 'Hyderabad North',
+            'city': 'Hyderabad',
+            'project_manager': 'Ravi Kumar',
+            'status': 'Active',
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(s_xx.status_code, 201)
+        xx_pk = s_xx.json()['id']
+
+        s_yy = self.client.post('/api/sites/', {
+            'site_id': 'YY-SITE',
+            'site_name': 'YY Construction Site',
+            'location': 'Bengaluru East',
+            'city': 'Bengaluru',
+            'project_manager': 'Anitha Rao',
+            'status': 'Active',
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(s_yy.status_code, 201)
+        yy_pk = s_yy.json()['id']
+
+        # 2) Register two workers and assign each to XX vs YY
+        w1 = Worker.objects.create(worker_id='MS-W1', full_name='Worker Alpha', phone_number='9800000001', role='Engineer', department='Civil', joining_date=date.today())
+        w2 = Worker.objects.create(worker_id='MS-W2', full_name='Worker Beta', phone_number='9800000002', role='Laborer', department='Safety', joining_date=date.today())
+
+        a1 = self.client.post('/api/assignments/assign/', {'worker_id': 'MS-W1', 'construction_site': xx_pk, 'assigned_role': 'Site Engineer'}, content_type='application/json', **self.auth)
+        a2 = self.client.post('/api/assignments/assign/', {'worker_id': 'MS-W2', 'construction_site': yy_pk, 'assigned_role': 'Safety Technician'}, content_type='application/json', **self.auth)
+        self.assertIn(a1.status_code, (200, 201))
+        self.assertIn(a2.status_code, (200, 201))
+
+        # Verify site worker filter returns strictly site-assigned workers
+        xx_workers = self.client.get('/api/workers/?site_id=XX-SITE', **self.auth).json()
+        self.assertEqual([w['worker_id'] for w in xx_workers], ['MS-W1'])
+        yy_workers = self.client.get('/api/workers/?site_id=YY-SITE', **self.auth).json()
+        self.assertEqual([w['worker_id'] for w in yy_workers], ['MS-W2'])
+
+        # 3) Configure site-specific severity rule on YY-SITE
+        rule_res = self.client.post('/api/severity-rules/', {
+            'violation_type': 'Missing Vest',
+            'construction_site': yy_pk,
+            'severity': 'Critical',
+            'is_active': True,
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(rule_res.status_code, 201)
+
+        # 4) Start session on XX-SITE, verify session telemetry & violation isolation
+        sess_xx = self.client.post('/api/monitoring/sessions/start/', {
+            'site_id': 'XX-SITE',
+            'source_type': 'Laptop Webcam',
+            'zone': 'North Crane Zone',
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(sess_xx.status_code, 201)
+        xx_sess_id = sess_xx.json()['session_id']
+        xx_sess_obj = MonitoringSession.objects.get(session_id=xx_sess_id)
+        xx_site_obj = ConstructionSite.objects.get(site_id='XX-SITE')
+        yy_site_obj = ConstructionSite.objects.get(site_id='YY-SITE')
+
+        v_xx = Violation.objects.create(
+            violation_id='VIO-XX-1',
+            worker=w1,
+            worker_id_snapshot='MS-W1',
+            worker_name_snapshot='Worker Alpha',
+            construction_site=xx_site_obj,
+            site_id='XX-SITE',
+            site_name_snapshot='XX Construction Site',
+            monitoring_session=xx_sess_obj,
+            zone='North Crane Zone',
+            violation_type='Missing Helmet',
+            ai_detected_type='Missing Helmet',
+            ai_confidence_score=91.5,
+            confidence_score=91.5,
+            severity='High',
+            ppe_evaluation_snapshot={'helmet': 'MISSING', 'vest': 'PRESENT', 'gloves': 'UNKNOWN', 'boots': 'UNKNOWN'},
+        )
+        self.client.post('/api/monitoring/sessions/stop/', {'session_id': xx_sess_id}, content_type='application/json', **self.auth)
+
+        # Violation on YY-SITE via _create_violation_with_cooldown verifies configurable severity rule
+        from api.views import _create_violation_with_cooldown
+        v_yy = _create_violation_with_cooldown(
+            violation_type='Missing Vest',
+            missing_ppe='Safety Vest',
+            confidence=89.2,
+            severity='Medium',
+            worker=w2,
+            site_id='YY-SITE',
+            construction_site=yy_site_obj,
+            zone='South Gate',
+            source_file='Laptop Webcam',
+            ppe_evaluation_snapshot={'helmet': 'PRESENT', 'vest': 'MISSING', 'gloves': 'UNKNOWN', 'boots': 'UNKNOWN'},
+        )
+        self.assertIsNotNone(v_yy)
+        self.assertEqual(v_yy.severity, 'Critical')  # Overridden by site rule!
+
+        # 5) Export CSV & XLSX & PDF strictly scoped to XX-SITE and inspect file contents
+        import csv
+        import openpyxl
+        from django.conf import settings
+
+        rep_csv = self.client.post('/api/reports/', {
+            'title': 'XX Site CSV Audit',
+            'report_type': 'individual_site',
+            'file_format': 'csv',
+            'site_id': 'XX-SITE',
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(rep_csv.status_code, 200)
+        csv_rel = rep_csv.json()['file_path'].replace('/media/', '')
+        csv_abs = os.path.join(settings.MEDIA_ROOT, csv_rel)
+        self.assertTrue(os.path.exists(csv_abs))
+        with open(csv_abs, 'r', encoding='utf-8') as f:
+            csv_text = f.read()
+        self.assertIn('VIO-XX-1', csv_text)
+        self.assertIn('XX Construction Site', csv_text)
+        self.assertNotIn(v_yy.violation_id, csv_text)
+        self.assertNotIn('Worker Beta', csv_text)
+
+        rep_xlsx = self.client.post('/api/reports/', {
+            'title': 'XX Site XLSX Audit',
+            'report_type': 'individual_site',
+            'file_format': 'xlsx',
+            'site_id': 'XX-SITE',
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(rep_xlsx.status_code, 200)
+        xlsx_rel = rep_xlsx.json()['file_path'].replace('/media/', '')
+        xlsx_abs = os.path.join(settings.MEDIA_ROOT, xlsx_rel)
+        self.assertTrue(os.path.exists(xlsx_abs))
+        wb = openpyxl.load_workbook(xlsx_abs)
+        ws = wb.active
+        sheet_vals = ' '.join(str(c) for row in ws.iter_rows(values_only=True) for c in row if c is not None)
+        self.assertIn('VIO-XX-1', sheet_vals)
+        self.assertNotIn(v_yy.violation_id, sheet_vals)
+
+        rep_pdf = self.client.post('/api/reports/', {
+            'title': 'XX Site PDF Audit',
+            'report_type': 'individual_site',
+            'file_format': 'pdf',
+            'site_id': 'XX-SITE',
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(rep_pdf.status_code, 200)
+        pdf_rel = rep_pdf.json()['file_path'].replace('/media/', '')
+        pdf_abs = os.path.join(settings.MEDIA_ROOT, pdf_rel)
+        self.assertTrue(os.path.exists(pdf_abs))
+        with open(pdf_abs, 'rb') as pf:
+            self.assertTrue(pf.read(5).startswith(b'%PDF-'))
+
+        # Cleanup generated report files
+        for p in (csv_abs, xlsx_abs, pdf_abs):
+            if os.path.exists(p):
+                os.remove(p)
+
+        # Verify AdminAuditLog captured events
+        self.assertTrue(AdminAuditLog.objects.filter(action_type='SITE_CREATED', target_id='XX-SITE').exists())
+        self.assertTrue(AdminAuditLog.objects.filter(action_type='WORKER_ASSIGNED').exists())
+        self.assertTrue(AdminAuditLog.objects.filter(action_type='REPORT_GENERATED').exists())
+
+    def test_selective_violation_archive_restore_and_non_cascading_delete(self):
+        site = ConstructionSite.objects.create(site_id='DEL-SITE', site_name='Deletion Test Site')
+        worker = Worker.objects.create(worker_id='DEL-W1', full_name='Preserved Worker', phone_number='9811111111', role='Laborer', department='Civil', joining_date=date.today())
+        att = Attendance.objects.create(worker=worker, construction_site=site, site_id_snapshot='DEL-SITE', site_name_snapshot='Deletion Test Site', date=date.today(), status='Present')
+        cam = Camera.objects.create(camera_id='CAM-DEL', camera_name='Gate', construction_site=site, site_id='DEL-SITE', purpose='ppe_monitoring')
+
+        v1 = Violation.objects.create(violation_id='VIO-DEL-1', worker=worker, construction_site=site, site_id='DEL-SITE', violation_type='Missing Helmet', confidence_score=88.0, severity='High')
+        v2 = Violation.objects.create(violation_id='VIO-DEL-2', worker=worker, construction_site=site, site_id='DEL-SITE', violation_type='Missing Vest', confidence_score=85.0, severity='Medium')
+
+        # Direct permanent delete of unarchived violation MUST be rejected (400)
+        bad_del = self.client.delete(f'/api/violations/{v1.id}/?permanent=true', **self.auth)
+        self.assertEqual(bad_del.status_code, 400)
+        self.assertTrue(Violation.objects.filter(id=v1.id).exists())
+
+        # Archive v1
+        arch = self.client.post(f'/api/violations/{v1.id}/archive/', **self.auth)
+        self.assertEqual(arch.status_code, 200)
+        active_ids = [v['violation_id'] for v in self.client.get('/api/violations/?archived=active', **self.auth).json()]
+        self.assertNotIn('VIO-DEL-1', active_ids)
+        self.assertIn('VIO-DEL-2', active_ids)
+
+        # Restore v1 -> back in active list
+        rest = self.client.post(f'/api/violations/{v1.id}/restore/', **self.auth)
+        self.assertEqual(rest.status_code, 200)
+        active_ids_after = [v['violation_id'] for v in self.client.get('/api/violations/?archived=active', **self.auth).json()]
+        self.assertIn('VIO-DEL-1', active_ids_after)
+
+        # Bulk filter archive on DEL-SITE -> confirm missing confirm_permanent fails 400
+        bulk_arch = self.client.post('/api/violations/bulk-action/', {
+            'action': 'archive',
+            'apply_filters': True,
+            'filters': {'site_id': 'DEL-SITE'},
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(bulk_arch.status_code, 200)
+        self.assertEqual(bulk_arch.json()['affected_count'], 2)
+
+        bad_purge = self.client.post('/api/violations/bulk-action/', {
+            'action': 'delete_archived',
+            'ids': [v1.id],
+        }, content_type='application/json', **self.auth)
+        self.assertEqual(bad_purge.status_code, 400)
+
+        # Permanent delete of single archived record only
+        ok_purge = self.client.delete(f'/api/violations/{v1.id}/?permanent=true', **self.auth)
+        self.assertEqual(ok_purge.status_code, 200)
+        self.assertFalse(Violation.objects.filter(id=v1.id).exists())
+        self.assertTrue(Violation.objects.filter(id=v2.id).exists())
+
+        # Critical non-cascading check: Worker, Attendance, Camera, Site are ALL untouched!
+        self.assertTrue(Worker.objects.filter(id=worker.id).exists())
+        self.assertTrue(Attendance.objects.filter(id=att.id).exists())
+        self.assertTrue(Camera.objects.filter(id=cam.id).exists())
+        self.assertTrue(ConstructionSite.objects.filter(id=site.id).exists())
+
+    def test_worker_transfer_preserves_historical_site_and_analytics_compliance(self):
+        from api.services import compute_site_compliance_score
+
+        site_a = ConstructionSite.objects.create(site_id='TR-A', site_name='Transfer Origin Site')
+        site_b = ConstructionSite.objects.create(site_id='TR-B', site_name='Transfer Destination Site')
+        worker = Worker.objects.create(worker_id='TR-W1', full_name='Transfer Worker', phone_number='9822222222', role='Operator', department='Mechanical', joining_date=date.today())
+
+        # Assign to Site A, record attendance and violation at Site A
+        self.client.post('/api/assignments/assign/', {'worker_id': 'TR-W1', 'construction_site': site_a.id}, content_type='application/json', **self.auth)
+        man_att = self.client.post('/api/attendance/manual/', {'worker_pk': worker.id, 'type': 'entry'}, content_type='application/json', **self.auth)
+        self.assertEqual(man_att.status_code, 200)
+        Violation.objects.create(
+            violation_id='VIO-TR-A',
+            worker=worker,
+            worker_id_snapshot='TR-W1',
+            construction_site=site_a,
+            site_id='TR-A',
+            site_name_snapshot='Transfer Origin Site',
+            violation_type='Missing Helmet',
+            confidence_score=90.0,
+            severity='High',
+            ppe_evaluation_snapshot={'helmet': 'MISSING', 'vest': 'PRESENT', 'gloves': 'UNKNOWN', 'boots': 'UNKNOWN'},
+        )
+
+        # Transfer worker to Site B
+        tr_res = self.client.post('/api/assignments/transfer/', {'worker_id': 'TR-W1', 'construction_site': site_b.id, 'notes': 'Phase 2 reallocation'}, content_type='application/json', **self.auth)
+        self.assertIn(tr_res.status_code, (200, 201))
+
+        # Check assignment history & historical attendance/violation still point to TR-A!
+        hist = self.client.get('/api/assignments/worker-history/?worker_id=TR-W1', **self.auth)
+        self.assertEqual(hist.status_code, 200)
+        hdata = hist.json()
+        self.assertEqual(hdata['current_assignment']['site_id'], 'TR-B')
+        self.assertEqual(len(hdata['previous_assignments']), 1)
+        self.assertEqual(hdata['previous_assignments'][0]['site_id'], 'TR-A')
+        self.assertEqual(hdata['attendances'][0]['site_id_snapshot'], 'TR-A')
+        self.assertEqual(hdata['violations'][0]['site_id'], 'TR-A')
+
+        # Compliance score formula excludes UNKNOWN observations:
+        # Violation snapshot above has 1 PRESENT + 1 MISSING + 2 UNKNOWN -> 50.0%
+        score_a = compute_site_compliance_score(site_a)
+        self.assertEqual(score_a['evaluated_observations'], 2)
+        self.assertEqual(score_a['compliant_observations'], 1)
+        self.assertEqual(score_a['compliance_percentage'], 50.0)
+
+        # Analytics & Dashboard stats endpoints return valid multi-site breakdowns
+        ana = self.client.get('/api/analytics/sites/', **self.auth)
+        self.assertEqual(ana.status_code, 200)
+        self.assertIn('site_comparison_matrix', ana.json())
+        self.assertIn('charts', ana.json())
+
+        dash = self.client.get('/api/dashboard/stats/?site_id=TR-A', **self.auth)
+        self.assertEqual(dash.status_code, 200)
+        djson = dash.json()
+        self.assertIn('total_sites', djson)
+        self.assertIn('overall_compliance_score', djson)
+        self.assertIn('site_compliance_overview', djson)
+
+        # Authorization boundary checks: unauthenticated -> 401, non-admin -> 403
+        self.assertEqual(self.client.get('/api/sites/').status_code, 401)
+        self.assertEqual(self.client.get('/api/analytics/sites/', **self.viewer_auth).status_code, 403)
+        self.assertEqual(self.client.get('/api/audit-logs/', **self.viewer_auth).status_code, 403)
+
